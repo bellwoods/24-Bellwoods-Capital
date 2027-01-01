@@ -231,6 +231,9 @@ def get_history(request):
 Functions to get certain statistics 
 '''
 class Statistics:
+    # The views below are grouped in this class only as a namespace (urls.py uses Statistics.<view>).
+    # api_view turns each into a view function, so they take request, not self.
+    # pylint: disable=no-self-argument
     MAX_QUEST_COUNT = 5
     MAX_LOOKBACK_DAYS = 30
 

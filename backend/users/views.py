@@ -1190,6 +1190,21 @@ def get_coins(request):
         return Response({"response": "user's meta doesnt exist for some reason"}, 400)
 
 
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def set_user_interests(request):
+    """ Replace the signed-in user's interests with the list in the request. The app's
+    onboarding saves the topics picked here, and buddy suggestions use them.
+    """
+    interests = request.data.get("interests")
+    if not isinstance(interests, list) or not all(isinstance(i, str) for i in interests):
+        return Response({"error": "Send interests as a list of text."}, status=status.HTTP_400_BAD_REQUEST)
+    cleaned = list(dict.fromkeys(i.strip() for i in interests if i.strip()))
+    meta = get_object_or_404(UserMeta, user=request.user)
+    meta.interests.set(cleaned, clear=True)
+    return Response({"interests": cleaned})
+
+
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def get_user_interests(request):

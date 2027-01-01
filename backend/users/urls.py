@@ -72,6 +72,7 @@ urlpatterns = [
          name="api-get-active-journeys"),
     path('sample-non-buddy/', get_random_non_buddy, name='api-get-random-user'),
     path('set-expo-token/', set_expo_token, name='api-set-expo-token'),
+    path('set-user-interests/', set_user_interests, name='api-set-user-interests'),
     path('get-user-interests/', get_user_interests,
          name='api-get-user-interests'),
     path('get-user-playlist/', playlist, name='api-get-user-playlist'),

@@ -255,6 +255,19 @@ class ProfileSettingsTests(ApiTestCase):
                                            {"firstname": " ", "lastname": "B"}).status_code, 400)
         self.assertEqual(self.meta().firstname, "Alice")
 
+    def test_set_interests_replaces_them(self):
+        response = self.client.post(reverse("api-set-user-interests"), {"interests": ["coding", " reading ", "coding"]},
+                                    format="json")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["interests"], ["coding", "reading"])
+        self.client.post(reverse("api-set-user-interests"), {"interests": ["art"]}, format="json")
+        self.assertEqual(sorted(self.meta().interests.names()), ["art"])
+
+    def test_set_interests_needs_a_list_of_text(self):
+        for body in ({}, {"interests": "coding"}, {"interests": [1, 2]}):
+            self.assertEqual(self.client.post(reverse("api-set-user-interests"), body, format="json").status_code,
+                             400, body)
+
     def test_set_bio(self):
         # Trailing spaces are removed; leading ones are kept, as people may indent on purpose
         self.client.post(reverse("set-user-bio"), {"bio": "  Hi there  "})
