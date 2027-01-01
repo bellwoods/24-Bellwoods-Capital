@@ -27,7 +27,7 @@ def get_user_timezone(user_meta):
     Returns the tzinfo for a user's saved timezone, falling back to the default
     if the user has no metadata or the saved name isn't a valid IANA timezone.
     '''
-    name = getattr(user_meta, 'timezone', None) or DEFAULT_TIMEZONE
+    name = getattr(user_meta, 'streak_timezone', None) or DEFAULT_TIMEZONE
     try:
         return pytz.timezone(name)
     except pytz.UnknownTimeZoneError:

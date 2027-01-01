@@ -9,6 +9,7 @@ import {
     isTransientPushError,
 } from "./networkingHelpers/notifications";
 import {syncStreakReminderTimezone} from "./networkingHelpers/streakReminders";
+import {rateLimitMessage} from "./networkingHelpers/rateLimit";
 import * as Notifications from "expo-notifications";
 import url from "./networkingHelpers/BackendURL";
 
@@ -228,19 +229,14 @@ export class NetworkContextProvider extends React.Component {
                 Authorization: "Token " + this.state.token,
             },
             body: JSON.stringify({
-                phone_number: inputNumber,
+                phone_numbers: [String(inputNumber)],
             }),
         };
         try {
-            let fetchResponse = await fetch(url + "/api/auth/get-user-with-phone-number/", data);
+            let fetchResponse = await fetch(url + "/api/auth/match-phone-numbers/", data);
             let respJson = await fetchResponse.json();
-
-            if (fetchResponse.status !== 200) {
-                return {linked: false, username: ""};
-            } else {
-                const username = respJson.response;
-                return {linked: true, username};
-            }
+            const username = fetchResponse.status === 200 ? respJson.matches?.[String(inputNumber)] : undefined;
+            return username ? {linked: true, username} : {linked: false, username: ""};
         } catch (e) {
             console.log("failed to find a user with such a phone number");
             console.log(e);
@@ -297,6 +293,9 @@ export class NetworkContextProvider extends React.Component {
         try {
             let fetchResponse = await fetch(url + "/api/auth/register/", data);
             let respJson = await fetchResponse.json();
+            if (fetchResponse.status === 429) {
+                respJson = {response: rateLimitMessage(respJson?.retry_after)};
+            }
             console.log("fetchResponse.ok value:");
             console.log(fetchResponse.ok)
 
@@ -331,34 +330,8 @@ export class NetworkContextProvider extends React.Component {
         // Returns "ok", "inactive", "wrong" or "network". With quiet, errors are not shown as alerts.
         const version = ++this.authVersion;
         const identifier = login.trim();
-        // Check that the user has activated their account before trying to sign in
-        const data = {
-            method: "GET",
-            headers: {
-                Accept: "application/json",
-                "Content-Type": "application/json",
-                Authorization: null,
-            },
-        };
-        try {
-            let fetchResponse = await fetch(
-                url + "/api/auth/is_active/?identifier=" + encodeURIComponent(identifier),
-                data
-            );
-            let respJson = await fetchResponse.json();
-            if (respJson.active === false) {
-                if (!quiet) this.notActivatedAlert();
-                return "inactive";
-            } else if (respJson.active === "Unsuccessful" || respJson.active !== true) {
-                if (!quiet) this.WrongPasswordAlert();
-                return "wrong";
-            }
-        } catch (e) {
-            console.log("Activation check failed");
-            console.log(e);
-            if (!quiet) this.displayNoConnectionAlert(e);
-            return "network";
-        }
+        // The login response says when an account isn't activated yet (only once the password
+        // is right, so it can't be used to check which accounts exist)
         const data2 = {
             method: "POST",
             headers: {
@@ -397,6 +370,13 @@ export class NetworkContextProvider extends React.Component {
                 await this.checkIfAdmin();
                 await this.getUserMeta(token);
                 return "ok";
+            } else if (respJson.response === "NotActivated") {
+                if (!quiet) this.notActivatedAlert();
+                return "inactive";
+            } else if (fetchResponse.status === 429) {
+                if (!quiet) Alert.alert("Login Unsuccessful", rateLimitMessage(respJson.retry_after),
+                    [{text: "Close", style: "cancel"}]);
+                return "wrong";
             } else {
                 console.log("Authentication Failed!");
                 if (!quiet) this.WrongPasswordAlert();
@@ -539,8 +519,23 @@ export class NetworkContextProvider extends React.Component {
         this.pushCleanup = (async () => {
             await previousCleanup;
             await this.cleanupPushTokens(userToken, registration, version);
+            await this.revokeLoginToken(userToken);
         })();
         await this.removeToken();
+    };
+
+    // Delete the login token on the server, so a copy of it stops working too. Best effort:
+    // the app has already signed out locally, and tokens also expire after 30 days unused.
+    revokeLoginToken = async (userToken) => {
+        if (!userToken) return;
+        try {
+            await fetch(url + "/api/auth/logout/", {
+                method: "POST",
+                headers: {Accept: "application/json", Authorization: "Token " + userToken},
+            });
+        } catch (e) {
+            console.log("revokeLoginToken failed", e);
+        }
     };
 
     cleanupPushTokens = async (userToken, registration, version) => {
@@ -617,6 +612,11 @@ export class NetworkContextProvider extends React.Component {
         try {
             let fetchResponse = await fetch(url + "/api/auth/reset_password/", data);
             let respJson = await fetchResponse.json();
+            if (fetchResponse.status === 429) {
+                if (!quiet) Alert.alert("Reset password", rateLimitMessage(respJson.retry_after),
+                    [{text: "Close", style: "cancel"}]);
+                return false;
+            }
             if (respJson.response === "Unsuccessful") {
                 if (!quiet) this.forgotFailAlert();
                 this.setState({
@@ -959,9 +959,20 @@ export class NetworkContextProvider extends React.Component {
 
             if (!fetchResponse.ok) {
                 const text = await fetchResponse.text();
+                let reason;
+                try {
+                    reason = JSON.parse(text).response;
+                } catch {
+                    reason = undefined;
+                }
+                if (reason === "quest already unlocked") {
+                    await this.getFeaturedQuests(true);
+                    await this.getCoins();
+                    return {response: reason};
+                }
                 console.error("Unlock quest failed with status:", fetchResponse.status);
                 console.error("Body:", text);
-                if (JSON.parse(text).response === "not enough coins") {
+                if (reason === "not enough coins") {
                     this.displayNoConnectionAlert("You do not have enough coins so unlock this quest. Earn more coins by completing quests and come back later!"); // optional
                 } else {
                     this.displayNoConnectionAlert(text); // optional

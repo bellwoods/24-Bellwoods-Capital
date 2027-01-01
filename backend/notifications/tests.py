@@ -1,4 +1,5 @@
 import json
+from exponent_server_sdk import PushClient as RealPushClient
 from unittest.mock import call, patch
 
 from django.contrib.auth import get_user_model
@@ -313,6 +314,11 @@ class PushSendingTests(TestCase):
         )
 
     def setUp(self):
+        # The test runner replaces PushClient with a mock for the whole run. These tests mock the
+        # HTTP call underneath instead, so give them the real client back.
+        client_patch = patch("notifications.expo.PushClient", RealPushClient)
+        client_patch.start()
+        self.addCleanup(client_patch.stop)
         post_patch = patch("exponent_server_sdk.requests.Session.post")
         sleep_patch = patch("notifications.expo.time.sleep")
         self.post = post_patch.start()

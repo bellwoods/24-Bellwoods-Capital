@@ -4,11 +4,13 @@ from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
 
+from HappinessAppApi.permissions import IsStaffOrReadOnly
+
 from .models import *
 from .serializers import *
 
 @api_view(['GET', 'POST'])
-@permission_classes(())
+@permission_classes([IsStaffOrReadOnly])
 def surveys(request):
     """ This view determines the response for ALL survey objects based on
     whether it's given a GET or POST request.
@@ -52,7 +54,7 @@ def surveys(request):
 
 
 @api_view(['GET', 'PUT', 'DELETE'])
-@permission_classes(())
+@permission_classes([IsStaffOrReadOnly])
 def survey(request, sid):
     """ This view determines the response for a single survey object identified by it's sid.
     Response is based on whether it's given a GET, PUT or DELETE request.
@@ -97,32 +99,22 @@ def survey(request, sid):
         return Response(deleted)
 
 
-@api_view(['GET', 'POST'])
-@permission_classes(())
+@api_view(['GET'])
+@permission_classes([IsStaffOrReadOnly])
 def questions(request, sid):
-    """ This view determines the response for ALL survey questions in a survey object.
+    """ Return all the questions in the survey with id sid.
     """
-    if request.method == "GET":
+    # Obtain the survey object with the corresponding sid and create a
+    # survey question serializer based upon it
+    survey = Survey.objects.get(id = sid)
+    lst = survey.questions.all()
+    serializer = SurveyQuestionSerializer(lst, many=True)
 
-        # Obtain the survey object with the corresponding sid and create a 
-        # survey question serializer based upon it
-        survey = Survey.objects.get(id = sid)
-        lst = survey.questions.all()
-        serializer = SurveyQuestionSerializer(lst, many=True)
-
-        return Response(serializer.data)
-
-    else:
-        # Otherise, create a new survey question, then save and serialize it
-        q = SurveyQuestion(question=request.data["question"])
-        q.save()
-        serializer = SurveyQuestionSerializer(instance=q)
-
-        return Response(serializer.data)
+    return Response(serializer.data)
 
 
 @api_view(['GET', 'PUT', 'DELETE'])
-@permission_classes(())
+@permission_classes([IsStaffOrReadOnly])
 def question(request, *args, **kwargs):
     """ Given the question id of a survey question, this view determines
     the response based on whether the it is given a GET, PUT or DELETE request.

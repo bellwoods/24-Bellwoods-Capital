@@ -10,7 +10,9 @@ urlpatterns = [
         name="api-progress-completeSubmittedQuest"),
     path('completeAIGeneratedUserQuest/<int:qid>/', views.complete_ai_generated_user_quest,
         name="api-progress-completeAIGeneratedUserQuest"),
-    path('skipQuest/<int:qid>/', views.complete_quest,
+    path('completeLockedQuest/<int:qid>/', views.complete_locked_quest,
+        name="api-progress-completeLockedQuest"),
+    path('skipQuest/<int:qid>/', views.skip_quest,
         name="api-progress-skipQuest"),
     path('checkCompleteJourney/<int:jid>/', views.check_complete_journey,
         name="api-progress-getCompletedJourneys"),
@@ -24,9 +26,6 @@ urlpatterns = [
         name="streak"),
     path('getJourneyProgressNew/<int:jid>/', views.get_journey_progress,
          name="api-progress-getJourneyProgressNew"),
-    path('getSubmittedJourneyProgressNew/<int:jid>/', views.get_submitted_journey_progress,
-         name="api-progress-getSubmittedJourneyProgressNew"),
     # path('startJourney/<int:jid>/', views.start_journey,
-    #      name="api-progress-startJourney"),
-    path('addQuest/<int:jid>/<int:qid>/', views.add_quest, name="api-progress-addQuest")
+    #      name="api-progress-startJourney")
 ]

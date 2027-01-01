@@ -1,9 +1,15 @@
+import logging
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework.response import Response
-from .serializers import MessageSerializer
+from django.conf import settings
+from .serializers import MessageSerializer, ChatRequestSerializer
 from .models import Conversation, Message
 from .services.clients import client
+from .services.context import conversation_context
+from .services.usage import reserve_usage
+
+logger = logging.getLogger(__name__)
 
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
@@ -11,29 +17,34 @@ def get_response(request):
     """ Get a chatbot response.
     Future TODOs: establish an mcp, pagination
     """
-    serializer = MessageSerializer(data=request.data)
+    serializer = ChatRequestSerializer(data=request.data)
     if not serializer.is_valid():
-        return Response(serializer.errors, status=400)
+        error = str(next(iter(serializer.errors.values()))[0])
+        return Response({'error': error, **serializer.errors}, status=400)
     
+    reserve_usage(request.user, 'chatbot')
     conversation, created = Conversation.objects.get_or_create(user=request.user)
     Message.objects.create(
         conversation = conversation,
-        role = serializer.validated_data['role'],
+        role = "user",
         content = serializer.validated_data['content'],
     )
 
-    messages = MessageSerializer(conversation.messages.all(), many=True).data
+    messages = conversation_context(conversation)
 
     try:
         response = client.responses.create(
             prompt={
                 "id": "pmpt_6896639ae19c81969ebca657b08d79b5049dd7ea18b65a02",
+                "version": "3",
             },
             model="gpt-4.1-mini",
             input=messages,
+            max_output_tokens=settings.AI_CHAT_OUTPUT_TOKENS,
         )
-    except Exception as e:
-        return Response({"error": str(e)}, status=500)
+    except Exception:
+        logger.exception("Chatbot request failed")
+        return Response({"error": "The assistant is temporarily unavailable. Your message is saved; please try again later."}, status=500)
 
     Message.objects.create(
         conversation = conversation,
@@ -51,9 +62,10 @@ def clear_chat(request):
     try:
         conversation, created = Conversation.objects.get_or_create(user=request.user)
         conversation.messages.all().delete()
-        return Response({"response": "success"}, status=204)
-    except Exception as e:
-        return Response({"error": str(e)}, status=400)
+        return Response(status=204)
+    except Exception:
+        logger.exception("Chatbot request failed")
+        return Response({"error": "We couldn't clear your chat history. Please try again later."}, status=400)
 
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])

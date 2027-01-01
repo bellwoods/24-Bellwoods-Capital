@@ -42,7 +42,9 @@ class ShopPurchaseTest(TestCase):
         self.purchase()
         response = self.purchase()
 
-        self.assertEqual(response.status_code, 200)
+        # Buying a quest you already own is refused, and charges nothing
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data["response"], "quest already unlocked")
         self.meta.refresh_from_db()
         self.assertEqual(self.meta.coins, 400)
         self.assertEqual(self.user.unlocked_quests.count(), 1)

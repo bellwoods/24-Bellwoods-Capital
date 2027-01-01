@@ -9,6 +9,8 @@ urlpatterns = [
          name="api-quest"),
     path('<int:jid>/reorder-quests', views.re_order,
          name="api-re-order"),
+    path('submitted/<int:jid>/reorder-quests/', views.re_order_submitted,
+         name="api-re-order-submitted"),
     path('submit-journeys/', views.CreateNewJourneyView.as_view(), name="api-submit-journeys"),
     path('new-quest', views.CreateNewQuestView.as_view(), name="api-new-quest"),
     path('submit-journeys/<int:jid>/', views.update_user_journey, name="api-update-user-journey"),
@@ -21,9 +23,6 @@ urlpatterns = [
     path('add-user-favourite-journeys/<int:jid>/<str:submitted>/', views.favourite_journey, name="api-add-favourite-journey"),
     path('remove-user-favourite-journeys/<int:jid>/<str:submitted>/', views.unfavourite_journey, name="api-remove-favourite-journey"),
     path('get-favourite-journeys/', views.get_favourite_journey, name="api-get-favourite-journeys"),
-    path('is-journey-favourited/<int:jid>/', views.is_favourited_j, name="api-is-journey-fav"),
-
-    path('get-all-quest-types', views.get_all_quest_types, name="api-get-all-quest-types"),
     path('locked-quests', views.LockedQuestListView.as_view(), name="api-get-locked-quests"),
     path('unlock-quest', views.unlock_quest, name="api-unlock-quest"),
     path('get-ai-generated-quests/', views.get_ai_generated_quests, name="api-get-ai-generated-quests"),

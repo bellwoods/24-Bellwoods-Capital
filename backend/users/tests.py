@@ -1,10 +1,10 @@
-from django.test import TestCase, RequestFactory, override_settings
+from django.test import TestCase, RequestFactory, TransactionTestCase, override_settings
 from .views import *
 from .models import *
 from journeys.models import Quest, Journey
 from django.urls import reverse
 from rest_framework.authtoken.models import Token
-from rest_framework.test import APIClient
+from rest_framework.test import APIClient, force_authenticate
 from unittest import mock
 
 # Create your tests here.
@@ -19,6 +19,8 @@ class UserTestCase(TestCase):
     user: User
 
     def setUp(self) -> None:
+        # Sign-up and login are rate limited per IP, and the limits are kept in the cache
+        cache.clear()
         self.client = APIClient()
         self.factory = RequestFactory()
 
@@ -219,8 +221,9 @@ class UserTestCase(TestCase):
         self.assertIn('token', response.data)
         self.assertEqual(response.data['username'], self.user.username)
 
-    def test_activation_check_accepts_email(self):
-        """Test that the activation check finds an account by email address."""
+    def test_activation_check_accepts_identifier(self):
+        """The app sends "identifier" (a username or email). The check answers the same for every account,
+        so it can't reveal which ones exist; login says when an account isn't activated yet."""
         response = self.client.get(reverse('api-user-is-active'), {
             'identifier': 'TEST.EMAIL@gmail.com'
         })
@@ -239,7 +242,7 @@ class UserTestCase(TestCase):
         data = {'phone_number': '9876543'}
         response = self.client.post(reverse('set-phone-number'), data=data, format='json')
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.data['phone_number'], 9876543)
+        self.assertEqual(response.data['phone_number'], '9876543')
         self.user_meta.refresh_from_db()
         self.assertEqual(self.user_meta.phone_number, '9876543')
 
@@ -281,6 +284,7 @@ class UserTestCase(TestCase):
 
         data = {"to": "use"}
         request = self.factory.post(path='/get-users-with-search/', data=data, content_type='application/json')
+        force_authenticate(request, user=self.user)
         response = get_users_with_search(request=request)
         self.assertEqual(len(response.data['response']), 1)
         self.assertIn("username", response.data['response'][0])
@@ -296,13 +300,6 @@ class UserTestCase(TestCase):
         response = self.client.get(reverse('api-get-active-journeys'), format='json')
         self.assertEqual(response.status_code, 200)
         self.assertEqual([], response.data) # Should have no active journeys
-
-    def test_set_user_interests(self):
-        """Test setting user interests."""
-        data = {'interests': ['coding', 'reading']}
-        response = self.client.post(reverse('api-set-user-interests'), data=data, format='json')
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.data['interests'], ['coding', 'reading'])
 
     def test_get_user_email(self):
         """Test fetching user email."""
@@ -350,7 +347,7 @@ class UserTestCase(TestCase):
         response = self.client.get(reverse('api-user-get-streak-reminder-settings'), format='json')
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data['enabled'], True)
-        self.assertEqual(response.data['timezone'], 'America/Toronto')
+        self.assertEqual(response.data['timezone'], 'UTC')
         self.assertEqual(str(response.data['time']), '09:00:00')
 
     def test_set_streak_reminder_settings(self):
@@ -359,7 +356,7 @@ class UserTestCase(TestCase):
         self.assertEqual(response.status_code, 200)
         self.user_meta.refresh_from_db()
         self.assertFalse(self.user_meta.streak_reminders_enabled)
-        self.assertEqual(self.user_meta.timezone, 'Asia/Tokyo')
+        self.assertEqual(self.user_meta.streak_timezone, 'Asia/Tokyo')
         self.assertEqual(str(self.user_meta.pref_alert_time), '20:30:00')
 
     def test_set_streak_reminder_settings_rejects_invalid_values(self):
@@ -370,7 +367,168 @@ class UserTestCase(TestCase):
             self.assertEqual(response.status_code, 400)
         self.user_meta.refresh_from_db()
         self.assertTrue(self.user_meta.streak_reminders_enabled)
-        self.assertEqual(self.user_meta.timezone, 'America/Toronto')
+        self.assertEqual(self.user_meta.streak_timezone, 'UTC')
+
+    def test_get_profile_public_quests(self):
+        """Profile quests respect each quest's access level and the viewer's buddy status."""
+        from journeys.models import SubmittedQuest, AccessibleBy
+
+        creator = User.objects.create_user(username='creator', email='creator@gmail.com', password='p@$$w0rd')
+        for name, access, approved in [("Public", AccessibleBy.EVERYONE, True),
+                                       ("Unreviewed", AccessibleBy.EVERYONE, False),
+                                       ("Friends", AccessibleBy.FRIENDS, False),
+                                       ("Private", AccessibleBy.PRIVATE, True)]:
+            SubmittedQuest.objects.create(name=name, description=name, user_name=creator.username,
+                                          email=creator.email, created_by=creator, access=access,
+                                          approved=approved)
+
+        url = reverse(viewname="api-get-user-profile")
+
+        # A non-buddy only sees quests shared with everyone that staff have approved
+        response = self.client.post(url, {"username": "creator"}, format="json")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual({q["name"] for q in response.data["public_quests"]}, {"Public"})
+
+        # A buddy also sees unreviewed and friends-only quests, but never private ones
+        self.user.buddy.add(creator)
+        response = self.client.post(url, {"username": "creator"}, format="json")
+        self.assertEqual({q["name"] for q in response.data["public_quests"]},
+                         {"Public", "Unreviewed", "Friends"})
+
+        # The creator's email is not exposed to viewers
+        for quest in response.data["public_quests"]:
+            self.assertNotIn("email", quest)
+
+        # Missing username is a bad request
+        response = self.client.post(url, {}, format="json")
+        self.assertEqual(response.status_code, 400)
+
+        # Unknown username is not found
+        response = self.client.post(url, {"username": "nobody"}, format="json")
+        self.assertEqual(response.status_code, 404)
+
+    def test_get_profile_quests_after_username_change(self):
+        """Profile quests follow their creator after a username change, not the stale user_name on the quest."""
+        from journeys.models import SubmittedQuest, AccessibleBy
+
+        creator = User.objects.create_user(username='creator', email='creator@gmail.com', password='p@$$w0rd')
+        SubmittedQuest.objects.create(name="Public", description="Public", user_name=creator.username,
+                                      email=creator.email, created_by=creator, access=AccessibleBy.EVERYONE,
+                                      approved=True)
+        SubmittedQuest.objects.create(name="Friends", description="Friends", user_name=creator.username,
+                                      email=creator.email, created_by=creator, access=AccessibleBy.FRIENDS)
+
+        # The creator renames themself, and someone else claims the old username
+        creator.username = 'renamed'
+        creator.save()
+        impostor = User.objects.create_user(username='creator', email='impostor@gmail.com', password='p@$$w0rd')
+        self.user.buddy.add(impostor)
+
+        url = reverse(viewname="api-get-user-profile")
+
+        # The quests still show on the creator's profile under the new username
+        response = self.client.post(url, {"username": "renamed"}, format="json")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual({q["name"] for q in response.data["public_quests"]}, {"Public"})
+
+        # The account that took the old username doesn't get the creator's quests, even for a buddy of that account
+        response = self.client.post(url, {"username": "creator"}, format="json")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["public_quests"], [])
+        
+    def test_registration_invalid_email(self):
+        """Test signing up using invalid email."""
+
+        invalid_emails = [
+            'jackie<>ripper.gmail.com',
+            'no-at-sign.com',
+            'a@b',
+            'two@@signs.com',
+            'spaces in@gmail.com',
+            '',
+            None,
+            123,
+        ]
+        for i, email in enumerate(invalid_emails):
+            with self.subTest(email=email):
+                username = f'invalidemail{i}'
+                data = {
+                    'firstname': 'hank',
+                    'lastname': 'hank',
+                    'username': username,
+                    'email': email,
+                    'password': 'p@$$w0rd',
+                    'age': '23',
+                    'sex': 'M'
+                }
+                request = self.factory.post(path='/register/', data=data, content_type='application/json')
+                response = register(request)
+
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.data['response'], 'Please enter a valid email address.')
+                self.assertFalse(User.objects.filter(username=username).exists())
+
+    def test_registration_missing_email(self):
+        """Test signing up with no email field in the request."""
+
+        data = {
+            'firstname': 'hank',
+            'lastname': 'hank',
+            'username': 'missingemail',
+            'password': 'p@$$w0rd',
+            'age': '23',
+            'sex': 'M'
+        }
+        request = self.factory.post(path='/register/', data=data, content_type='application/json')
+        response = register(request)
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data['response'], 'Please enter a valid email address.')
+        self.assertFalse(User.objects.filter(username='missingemail').exists())
+
+    def test_request_email_change_invalid_email(self):
+        """Test requesting an email change to an invalid email."""
+
+        invalid_emails = [
+            'jackie<>ripper.gmail.com',
+            'no-at-sign.com',
+            'a@b',
+            'two@@signs.com',
+            'spaces in@gmail.com',
+            123,
+        ]
+        for email in invalid_emails:
+            with self.subTest(email=email):
+                response = self.client.post(reverse('request-email-change'), data={'new_email': email}, format='json')
+
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.data['error'], 'Please enter a valid email address.')
+                self.user_meta.refresh_from_db()
+                self.assertIsNone(self.user_meta.pending_email)
+
+    def test_request_email_change_missing_email(self):
+        """Test requesting an email change with an empty, null or missing email."""
+
+        for data in [{'new_email': ''}, {'new_email': '   '}, {'new_email': None}, {}]:
+            with self.subTest(data=data):
+                response = self.client.post(reverse('request-email-change'), data=data, format='json')
+
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.data['error'], 'Please enter a new email address.')
+                self.user_meta.refresh_from_db()
+                self.assertIsNone(self.user_meta.pending_email)
+
+    def test_get_user_meta_without_profile_returns_json(self):
+        """An account with no UserMeta (e.g. made with createsuperuser) gets a JSON 404, not an HTML 500 page."""
+        admin = User.objects.create_superuser(username='nometa', email='nometa@gmail.com', password='p@$$w0rd')
+        client = APIClient()
+        client.force_authenticate(user=admin)
+
+        response = client.get('/api/auth/get_user_meta/')
+
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response['Content-Type'], 'application/json')
+
 
 class BioTest(TestCase):
     """Tests for the set_user_bio endpoint"""
@@ -641,6 +799,10 @@ class ProfileViewTestCase(TestCase):
         self.assertEqual(response.status_code, 200)
         return response.data["user"]
 
+    def passerby_client(self):
+        """A signed-in user who isn't privateowner's buddy. Profiles need a login, so this is "anyone"."""
+        return self.make_user("passerby", "5550099")[1]
+
 class ProfileQuestsTest(ProfileViewTestCase):
     """Tests for the quests privateowner made showing on their profile (issue #91)"""
 
@@ -654,10 +816,10 @@ class ProfileQuestsTest(ProfileViewTestCase):
         someone_else, _ = self.make_user("someoneelse", "5550015")
         self.make_quest("Someone else's quest", AccessibleBy.EVERYONE, maker=someone_else)
 
-    def make_quest(self, name, access, is_shared=False, maker=None):
+    def make_quest(self, name, access, is_shared=False, maker=None, approved=True):
         maker = maker or self.owner
         return SubmittedQuest.objects.create(name=name, user_name=maker.username, email=maker.email,
-                                             access=access, is_shared=is_shared, created_by=maker)
+                                             access=access, is_shared=is_shared, created_by=maker, approved=approved)
 
     def quest_names(self, client):
         return [quest["name"] for quest in self.view_owner(client)["public_quests"]]
@@ -666,8 +828,10 @@ class ProfileQuestsTest(ProfileViewTestCase):
         _, stranger_client = self.make_user("stranger", "5550013")
         self.assertEqual(self.quest_names(stranger_client), ["Morning walk"])
 
-    def test_signed_out_viewers_see_only_everyone_quests(self) -> None:
-        self.assertEqual(self.quest_names(APIClient()), ["Morning walk"])
+    def test_signed_out_viewers_cant_see_profiles(self) -> None:
+        response = APIClient().post(reverse("api-fetch-user-by-username"), data={"username": "privateowner"},
+                                    format="json")
+        self.assertEqual(response.status_code, 401)
 
     def test_buddies_also_see_buddies_only_quests(self) -> None:
         _, friend_client = self.make_buddy()
@@ -692,7 +856,7 @@ class ProfileQuestsTest(ProfileViewTestCase):
         self.assertNotIn("public_quests", self.view_owner(friend_client))
 
     def test_quests_leave_out_email_and_username(self) -> None:
-        quest = self.view_owner(APIClient())["public_quests"][0]
+        quest = self.view_owner(self.passerby_client())["public_quests"][0]
         self.assertEqual(quest["name"], "Morning walk")
         self.assertEqual(quest["access"], AccessibleBy.EVERYONE)
         self.assertNotIn("email", quest)
@@ -702,8 +866,8 @@ class ProfileQuestsTest(ProfileViewTestCase):
         """Quests keep the username they were made under, so the profile finds them by who made them"""
         response = self.owner_client.patch(reverse("set-username"), data={"username": "renamedowner"}, format="json")
         self.assertEqual(response.status_code, 200)
-        response = APIClient().post(reverse("api-fetch-user-by-username"), data={"username": "renamedowner"},
-                                    format="json")
+        response = self.passerby_client().post(reverse("api-fetch-user-by-username"), data={"username": "renamedowner"},
+                                               format="json")
         self.assertEqual([quest["name"] for quest in response.data["user"]["public_quests"]], ["Morning walk"])
 
 
@@ -728,7 +892,7 @@ class ProfileAchievementsTest(ProfileViewTestCase):
             self.assertNotIn(hidden, user_data)
 
     def test_profiles_show_every_achievement_with_progress(self) -> None:
-        user_data = self.view_owner(APIClient())
+        user_data = self.view_owner(self.passerby_client())
         self.assertEqual(len(user_data["achievements"]), 12)
         self.assertEqual(self.progress(user_data, "Quest Taker"), (5, 5))
         self.assertEqual(self.progress(user_data, "Adventurer"), (5, 15))
@@ -741,7 +905,7 @@ class ProfileAchievementsTest(ProfileViewTestCase):
         self.assertEqual(self.view_owner(stranger_client)["achievements"], own_screen.data)
 
     def test_profiles_show_quests_done_and_xp_this_month(self) -> None:
-        user_data = self.view_owner(APIClient())
+        user_data = self.view_owner(self.passerby_client())
         self.assertEqual(user_data["num_quests_completed"], 5)
         self.assertEqual(user_data["monthly_xp"], 40)
 
@@ -764,7 +928,7 @@ class ProfileAchievementsTest(ProfileViewTestCase):
 
     def test_users_without_profile_info_still_load(self) -> None:
         self.owner_meta.delete()
-        user_data = self.view_owner(APIClient())
+        user_data = self.view_owner(self.passerby_client())
         self.assertEqual(user_data["achievements"], [])
         self.assertIsNone(user_data["num_quests_completed"])
         self.assertIsNone(user_data["monthly_xp"])
@@ -835,7 +999,7 @@ class ProfileFavouritesTest(ProfileViewTestCase):
     def test_other_users_get_no_favourites(self) -> None:
         _, stranger_client = self.make_user("stranger", "5550013")
         self.assertIsNone(self.view_owner(stranger_client)["favourite_quests"])
-        self.assertIsNone(self.view_owner(APIClient())["favourite_quests"])
+        self.assertIsNone(self.view_owner(self.passerby_client())["favourite_quests"])
 
     def test_locked_profiles_send_no_favourites(self) -> None:
         _, friend_client = self.make_buddy()
@@ -950,9 +1114,9 @@ class ProfilePrivacyTest(ProfileViewTestCase):
         _, stranger_client = self.make_user("stranger", "5550011")
         self.assert_locked(self.view_owner(stranger_client), "buddies")
 
-    def test_buddies_only_profile_is_locked_when_logged_out(self) -> None:
+    def test_buddies_only_profile_is_locked_for_signed_in_strangers(self) -> None:
         self.set_visibility("buddies")
-        self.assert_locked(self.view_owner(APIClient()), "buddies")
+        self.assert_locked(self.view_owner(self.passerby_client()), "buddies")
 
     def test_buddy_sees_buddies_only_profile_in_full(self) -> None:
         self.set_visibility("buddies")
@@ -1012,8 +1176,10 @@ class FetchAllUsersTest(ProfileViewTestCase):
         self.assertEqual(self.listed(friend_client)["privateowner"]["monthly_xp"], 0)
         self.set_visibility("only_me")
         row = self.listed(friend_client)["privateowner"]
-        for hidden in ["level", "age", "sex", "monthly_xp", "xp_carryover", "last_month_xp", "level_xp_requirement"]:
+        for hidden in ["level", "monthly_xp", "xp_carryover", "last_month_xp", "level_xp_requirement"]:
             self.assertIsNone(row[hidden])
+        for never_listed in ["age", "sex", "phone_number"]:
+            self.assertNotIn(never_listed, row)
         self.assertEqual(row["interests"], [])
         self.assertEqual(row["firstname"], "Priv")  # still findable by name
         self.assertEqual(self.listed(self.owner_client)["privateowner"]["monthly_xp"], 0)
@@ -1050,7 +1216,7 @@ class PublicQuestsOnProfileTest(TestCase):
         for name, access in [("For everyone", AccessibleBy.EVERYONE), ("For friends", AccessibleBy.FRIENDS),
                              ("Just me", AccessibleBy.PRIVATE)]:
             SubmittedQuest.objects.create(name=name, email="maker@example.com", user_name="maker",
-                                          created_by=self.owner, access=access)
+                                          created_by=self.owner, access=access, approved=True)
         # Someone else's quest the owner saved to their library isn't theirs to show.
         SubmittedQuest.objects.create(name="Saved copy", email="maker@example.com", user_name="maker",
                                       created_by=self.owner, access=AccessibleBy.EVERYONE, is_shared=True)
@@ -1070,6 +1236,12 @@ class PublicQuestsOnProfileTest(TestCase):
     def test_stranger_sees_only_everyone_quests(self) -> None:
         quests = self.quests_seen_by(self.stranger)
         self.assertEqual([q["name"] for q in quests], ["For everyone"])
+
+    def test_stranger_doesnt_see_everyone_quests_before_staff_approve_them(self) -> None:
+        SubmittedQuest.objects.create(name="Waiting for review", email="maker@example.com", user_name="maker",
+                                      created_by=self.owner, access=AccessibleBy.EVERYONE)
+        self.assertEqual([q["name"] for q in self.quests_seen_by(self.stranger)], ["For everyone"])
+        self.assertIn("Waiting for review", [q["name"] for q in self.quests_seen_by(self.buddy)])
 
     def test_buddy_also_sees_friends_quests(self) -> None:
         names = {q["name"] for q in self.quests_seen_by(self.buddy)}
@@ -1404,3 +1576,55 @@ class BuddyRequestAuthTest(TestCase):
         self.assertEqual(self.post(self.bob_client, "send", {"to": "alice"}).data["response"], "Buddies!")
         self.assertTrue(self.is_buddy(self.alice, self.bob))
         self.assertFalse(Buddy_Request.objects.exists())
+
+
+class ResetPasswordRateLimitTestCase(TestCase):
+    """Tests that the password reset endpoint can't be spammed."""
+
+    def setUp(self) -> None:
+        from django.core.cache import cache
+        cache.clear()
+        self.user = User.objects.create_user(
+            username='resetuser',
+            email='reset.user@gmail.com',
+            password='p@$$w0rd'
+        )
+        self.url = reverse(viewname="api-reset_password")
+
+    def post_reset(self, email, ip='10.0.0.1'):
+        return self.client.post(self.url, data=json.dumps({'email': email}),
+                                content_type='application/json', REMOTE_ADDR=ip)
+
+    def test_repeat_request_for_same_email_is_blocked(self):
+        from django.core import mail
+        assert self.post_reset(self.user.email).status_code == 200
+        response = self.post_reset(self.user.email)
+        assert response.status_code == 429
+        assert response.json()['response'] == 'RateLimited'
+        assert len(mail.outbox) == 1
+
+    def test_same_email_from_different_ip_is_still_blocked(self):
+        assert self.post_reset(self.user.email, ip='10.0.0.1').status_code == 200
+        assert self.post_reset(self.user.email, ip='10.0.0.2').status_code == 429
+
+    def test_too_many_requests_from_one_ip_are_blocked(self):
+        for i in range(5):
+            assert self.post_reset(f'nobody{i}@gmail.com').status_code == 200
+        assert self.post_reset(self.user.email).status_code == 429
+
+    def test_other_ips_are_not_affected(self):
+        for i in range(6):
+            self.post_reset(f'nobody{i}@gmail.com', ip='10.0.0.1')
+        assert self.post_reset(self.user.email, ip='10.0.0.2').status_code == 200
+
+    def test_unknown_email_gets_same_response_as_registered_email(self):
+        from django.core import mail
+        registered = self.post_reset(self.user.email, ip='10.0.0.1')
+        unknown = self.post_reset('nobody@gmail.com', ip='10.0.0.2')
+        assert unknown.status_code == registered.status_code == 200
+        assert unknown.json() == registered.json()
+        assert len(mail.outbox) == 1
+
+    def test_repeat_request_for_unknown_email_is_blocked(self):
+        assert self.post_reset('nobody@gmail.com').status_code == 200
+        assert self.post_reset('nobody@gmail.com').status_code == 429

@@ -5,6 +5,15 @@ from django.core.validators import MaxValueValidator, MinValueValidator
 from journeys.models import Quest, Journey, SubmittedJourney
 from users.models import User
 
+# Values of Progress.progress and SubmittedProgress.progress
+QUEST_INCOMPLETE = 0
+QUEST_COMPLETE = 1
+# The user passed on the quest: it counts as done for finishing the journey, but
+# they earned nothing for it (no XP, coins, streak or history)
+QUEST_SKIPPED = 2
+# A journey is finished once every one of its quests is in one of these states
+QUEST_DONE = (QUEST_COMPLETE, QUEST_SKIPPED)
+
 
 class ProgressManager(models.Manager):
     """A query manager for the a quest's progress."""
@@ -26,11 +35,11 @@ class ProgressManager(models.Manager):
 
     def get_completed(self, user):
         """Returns the set of completed quests for a given user."""
-        return Progress.objects.filter(user=user, progress=1)
+        return Progress.objects.filter(user=user, progress=QUEST_COMPLETE)
 
     def get_skipped(self, user):
-        """Returns the set of incomplete quests for a given user."""
-        return Progress.objects.filter(user=user, progress=0)
+        """Returns the set of skipped quests for a given user."""
+        return Progress.objects.filter(user=user, progress=QUEST_SKIPPED)
 
 
 class Progress(models.Model):
@@ -48,8 +57,8 @@ class Progress(models.Model):
         )
 
     The progress on a journey's quest is represented by the time when that
-    quest was completed, and whether the quest was completed or not through the
-    <progress> field, which can be either 1 or 0.
+    quest was completed, and its state through the <progress> field: 0 for
+    incomplete, 1 for complete or 2 for skipped (see QUEST_* above).
     """
     user = models.ForeignKey(User, on_delete=models.CASCADE)
     journey = models.ForeignKey(Journey, on_delete=models.CASCADE)
@@ -57,8 +66,8 @@ class Progress(models.Model):
     complete_time = models.DateTimeField(auto_now=True)
     #If you are looking at this with the intention of figuring out how to make Quests repeat,
     #There is a functional version in the Repeating-Quests GitHUb branch.
-    progress = models.IntegerField(validators=[MaxValueValidator(1),
-                                               MinValueValidator(0)])
+    progress = models.IntegerField(validators=[MaxValueValidator(QUEST_SKIPPED),
+                                               MinValueValidator(QUEST_INCOMPLETE)])
     objects = models.Manager()
     manager = ProgressManager()
 
@@ -85,8 +94,8 @@ class SubmittedProgress(models.Model):
         )
 
     The progress on a journey's quest is represented by the time when that
-    quest was completed, and whether the quest was completed or not through the
-    <progress> field, which can be either 1 or 0.
+    quest was completed, and its state through the <progress> field: 0 for
+    incomplete, 1 for complete or 2 for skipped (see QUEST_* above).
     """
     user = models.ForeignKey(User, on_delete=models.CASCADE)
     journey = models.ForeignKey(SubmittedJourney, on_delete=models.CASCADE)
@@ -94,8 +103,8 @@ class SubmittedProgress(models.Model):
     complete_time = models.DateTimeField(auto_now=True)
     #If you are looking at this with the intention of figuring out how to make Quests repeat,
     #There is a functional version in the Repeating-Quests GitHUb branch.
-    progress = models.IntegerField(validators=[MaxValueValidator(1),
-                                               MinValueValidator(0)])
+    progress = models.IntegerField(validators=[MaxValueValidator(QUEST_SKIPPED),
+                                               MinValueValidator(QUEST_INCOMPLETE)])
     objects = models.Manager()
     manager = ProgressManager()
 

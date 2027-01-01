@@ -16,6 +16,8 @@ import re
 from django.contrib.auth.models import update_last_login
 from django.db import IntegrityError, transaction
 from rest_framework.authtoken.models import Token
+
+from .authentication import issue_token
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
 
@@ -191,7 +193,7 @@ def social_login(request):
         )
 
     update_last_login(None, user)
-    auth_token, _ = Token.objects.get_or_create(user=user)
+    auth_token = issue_token(user)
     return Response({
         "token": auth_token.key,
         "username": user.username,
