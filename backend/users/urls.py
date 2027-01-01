@@ -5,7 +5,8 @@ from .apple_auth import apple_sign_in
 from .google_auth import social_login
 
 urlpatterns = [
-    path('login/', UsernameOrEmailTokenView.as_view(), name="api-user-login"),
+    path('login/', login, name="api-user-login"),
+    path('logout/', logout, name="api-user-logout"),
     path('register/', register, name="api-user-register"),
     path('check-email/', check_email_availability, name="api-user-check-email"),
     path('social-login/', social_login, name="api-user-social-login"),
@@ -71,8 +72,6 @@ urlpatterns = [
          name="api-get-active-journeys"),
     path('sample-non-buddy/', get_random_non_buddy, name='api-get-random-user'),
     path('set-expo-token/', set_expo_token, name='api-set-expo-token'),
-    path('set-user-interests/', set_user_interests,
-         name='api-set-user-interests'),
     path('get-user-interests/', get_user_interests,
          name='api-get-user-interests'),
     path('get-user-playlist/', playlist, name='api-get-user-playlist'),
@@ -98,8 +97,7 @@ urlpatterns = [
     path('get-users-with-search/', get_users_with_search,
          name='get-users-with-search'),
     path('set-phone-number/', set_phone_number, name='set-phone-number'),
-    path('get-user-with-phone-number/', get_user_with_phone_number,
-         name='get-user-with-phone-number'),
+    path('match-phone-numbers/', match_phone_numbers, name='match-phone-numbers'),
     path('get-name-with-username/', get_name_with_username,
          name='get-name-with-username'),
     path('set-username/', set_username, name='set-username'),

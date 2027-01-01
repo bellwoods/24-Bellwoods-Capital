@@ -1,7 +1,9 @@
+import hashlib
 import json
 import logging
 import re
 import operator
+from smtplib import SMTPException
 from datetime import datetime
 from functools import reduce
 from random import sample
@@ -14,25 +16,30 @@ from django.contrib.auth.tokens import default_token_generator
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.validators import EmailValidator
 from django.contrib.sites.shortcuts import get_current_site
+from django.core.cache import cache
 from django.core.mail import send_mail
+from django.core.validators import validate_email
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import transaction
 from django.db.models import Q, Value
 from django.db.models.functions import Concat
-from django.db.models.signals import post_save
+from django.db.models.signals import post_save, pre_save
 from django.dispatch import receiver
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, render
 from django.template.loader import render_to_string
+from django.urls import reverse
 from django.utils.encoding import force_bytes, force_str
 from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
 from django.views.decorators.csrf import csrf_exempt
 from rest_framework import status, viewsets
 # Third-party imports
 from rest_framework.authtoken.models import Token
-from rest_framework.decorators import api_view, permission_classes
+from rest_framework.authtoken.serializers import AuthTokenSerializer
+from rest_framework.decorators import api_view, authentication_classes, permission_classes
 from rest_framework.exceptions import NotAuthenticated
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
-from rest_framework.authtoken.views import ObtainAuthToken
 from taggit.managers import TaggableManager
 from taggit.models import Tag
 import pytz
@@ -46,7 +53,9 @@ from questdata.models import *
 # from journeys.serializers import JourneySerializer
 from users.serializers import UserMetaSerializer
 from users.models import ProfileVisibility
+from .authentication import issue_token
 from .tokens import account_activation_token
+from .timezones import registration_streak_timezone
 
 User = get_user_model()
 
@@ -58,63 +67,53 @@ def create_token(sender, instance=None, created=False, **kwargs):
     if created:
         Token.objects.create(user=instance)
 
+@receiver(pre_save, sender=settings.AUTH_USER_MODEL)
+def log_out_everywhere_on_password_change(sender, instance, update_fields=None, **kwargs):
+    # A password reset should also stop anyone who has an old login token
+    if instance.pk is None or (update_fields is not None and "password" not in update_fields):
+        return
+    old_password = sender.objects.filter(pk=instance.pk).values_list("password", flat=True).first()
+    if old_password is not None and old_password != instance.password:
+        Token.objects.filter(user_id=instance.pk).delete()
+
 @api_view(['GET'])
 @permission_classes((IsAuthenticated,))
 def is_valid_token(request):
     return Response({'valid': True})
 
+# Older versions of the app call this before logging in. It used to reveal which usernames
+# exist, so it now gives the same answer for everyone; login reports unactivated accounts.
+# Remove it once those versions are no longer in use.
 @api_view(['GET'])
 @permission_classes([])
 def is_active(request):
-    # Check account activation using the username or email entered at sign-in.
-    identifier = request.GET.get('identifier') or request.GET.get('username')
-    user = None
-    if identifier:
-        user = User.objects.filter(username__iexact=identifier).first()
-        if user is None:
-            user = User.objects.filter(email__iexact=identifier).first()
-    if user:
-        return Response({'active': user.is_active})
-    return Response({'active': 'Unsuccessful'})
-
-
-class UsernameOrEmailTokenView(ObtainAuthToken):
-    """Authenticate by username or email, then return the account's token."""
-
-    def post(self, request, *args, **kwargs):
-        # Resolve email addresses to the stored username expected by Django authentication.
-        identifier = request.data.get('identifier') or request.data.get('username')
-        password = request.data.get('password')
-        user = None
-        if identifier:
-            user = User.objects.filter(username__iexact=identifier).first()
-            if user is None:
-                user = User.objects.filter(email__iexact=identifier).first()
-
-        if user is None:
-            return Response(
-                {'non_field_errors': ['Unable to log in with provided credentials.']},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        serializer = self.get_serializer(
-            data={'username': user.username, 'password': password}
+    # Newer apps send the username or email entered at sign-in as "identifier"
+    name = request.GET.get('username') or request.GET.get('identifier')
+    max_length = User._meta.get_field('username').max_length
+    if not name or not name.strip() or len(name) > max_length:
+        return Response(
+            {"error": f"username is required and must not exceed {max_length} characters."},
+            status=status.HTTP_400_BAD_REQUEST,
         )
-        serializer.is_valid(raise_exception=True)
-        token, _ = Token.objects.get_or_create(user=serializer.validated_data['user'])
-        return Response({'token': token.key, 'username': user.username})
+    return Response({'active': True})
+
 
 @api_view(['POST'])
 @permission_classes([])
 def register(request):
-    em = request.data["email"].strip()
+    # Each registration sends an email, so limit how many one IP can make
+    if _over_limit(f'register:ip:{_client_ip(request)}', REGISTER_IP_MAX_REQUESTS, REGISTER_IP_WINDOW_SECONDS):
+        return _rate_limited_response(REGISTER_IP_WINDOW_SECONDS)
+    # Coerce to str so a missing, null or non-string email is rejected below instead of crashing
+    em = str(request.data.get("email") or "").strip()
     um = request.data["username"]
     phone = request.data.get("phone_number")  # Use .get() to handle missing data gracefully
 
+    # Check if email is in a valid format
     try:
-        EmailValidator()(em)
+        validate_email(em)
     except DjangoValidationError:
-        return Response({"response": "Enter a valid email address.", "field": "email"}, status=400)
+        return Response({"response": "Please enter a valid email address.", "field": "email"}, status=400)
 
     if not re.fullmatch(r"[A-Za-z0-9._@+-]{3,30}", um):
         return Response({
@@ -138,37 +137,49 @@ def register(request):
     if phone and UserMeta.objects.filter(phone_number=phone).exists():
         return Response({"response": "An account is already registered with this phone number."}, status=400)
 
-    # Create and save the user if all checks pass
-    user = User.objects.create_user(
-        username=um,
-        email=em,
-        password=request.data["password"]
-    )
-    user.is_active = False
-    user.save()
+    # Save the account and send the activation email together: if the email can't be sent,
+    # nothing is saved, so the user can sign up again with the same username and email
+    # instead of being left with an inactive account they can never activate
+    try:
+        with transaction.atomic():
+            # Create and save the user if all checks pass
+            user = User.objects.create_user(
+                username=um,
+                email=em,
+                password=request.data["password"]
+            )
+            user.is_active = False
+            user.save()
 
-    # Save user meta information, including phone number if provided
-    UserMeta.objects.create(
-        user=user,
-        firstname=request.data["firstname"],
-        lastname=request.data["lastname"],
-        age=request.data["age"],
-        sex=request.data["sex"],
-        phone_number=phone if phone else None  # Handle optional phone number
-    )
+            # Save user meta information, including phone number if provided
+            UserMeta.objects.create(
+                user=user,
+                firstname=request.data["firstname"],
+                lastname=request.data["lastname"],
+                age=request.data["age"],
+                sex=request.data["sex"],
+                phone_number=phone if phone else None,  # Handle optional phone number
+                streak_timezone=registration_streak_timezone(request),
+            )
 
-    current_site = get_current_site(request)
-    mail_subject = 'Activate your Thrive account'
-    message = render_to_string('email_template.html', {
-        'user': user,
-        'domain': current_site.domain,
-        'uid': urlsafe_base64_encode(force_bytes(user.pk)),
-        'token': account_activation_token.make_token(user),
-    })
-    to_email = em
+            current_site = get_current_site(request)
+            mail_subject = 'Activate your Thrive account'
+            message = render_to_string('email_template.html', {
+                'user': user,
+                'domain': current_site.domain,
+                'uid': urlsafe_base64_encode(force_bytes(user.pk)),
+                'token': account_activation_token.make_token(user),
+            })
+            to_email = em
 
-    # Send confirmation email
-    send_mail(mail_subject, message, 'bellwoodspw@gmail.com', [to_email], fail_silently=False)
+            # Send confirmation email
+            send_mail(mail_subject, message, 'bellwoodspw@gmail.com', [to_email], fail_silently=False)
+    # SMTPException covers errors from the mail server; OSError covers not being able to reach it
+    except (SMTPException, OSError) as e:
+        print(f"Activation email to new user {um} failed: {e}")
+        return Response({"response": "We couldn't send your activation email, so your account wasn't created. "
+                                     "Please try again in a few minutes."},
+                        status=status.HTTP_503_SERVICE_UNAVAILABLE)
     return Response({"response": 'Please confirm your email address to complete the registration'})
 
 
@@ -217,7 +228,6 @@ def get_preferred_notification_time(request):
 # Call this function with any text input - search by phone number, name, username
 # This function will return a list of all users that match the search.
 @api_view(['POST'])
-@permission_classes([])
 def get_users_with_search(request):
     t = request.data["to"]
 
@@ -251,22 +261,40 @@ def get_users_with_search(request):
 
     return Response({"response": users_list})
 
-# Call this function with a phone number input
-# This function will return the username of the individual that has that phone number.
-@api_view(['POST'])
-@permission_classes([])
-def get_user_with_phone_number(request):
-    phone_number = request.data["phone_number"]
+MAX_PHONE_NUMBERS_PER_MATCH = 1000
 
-    try:
-        user_meta = UserMeta.objects.get(phone_number=phone_number)
-        return Response({"response" : user_meta.user.username})
-    except UserMeta.DoesNotExist:
-        return Response({"response" : 'No such user'}, status=404)
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def match_phone_numbers(request):
+    """ Find which of the given phone numbers belong to Thrive users, in one request.
+    Add Friend sends the numbers from the user's contacts; looking them up one request
+    at a time was slow, and one failed request used to break the whole list (#201).
+
+    Body: {"phone_numbers": ["4165551111", "416-555-2222", ...]}
+    Returns {"matches": {"<number as sent>": "<username>"}} for the numbers that have an
+    account, not counting the requesting user's own number.
+    """
+    phone_numbers = request.data.get("phone_numbers")
+    if not isinstance(phone_numbers, list) or not all(isinstance(n, str) for n in phone_numbers):
+        return Response({"error": "Send phone_numbers as a list of strings."}, status=status.HTTP_400_BAD_REQUEST)
+    if len(phone_numbers) > MAX_PHONE_NUMBERS_PER_MATCH:
+        return Response({"error": f"Send at most {MAX_PHONE_NUMBERS_PER_MATCH} phone numbers at a time."},
+                        status=status.HTTP_400_BAD_REQUEST)
+
+    # Numbers are stored as digits only (see set_phone_number), so match on the digits
+    digits_by_number = {number: re.sub(r"\D", "", number) for number in phone_numbers}
+    usernames_by_digits = dict(
+        UserMeta.objects.filter(phone_number__in=set(digits_by_number.values()) - {""})
+        .exclude(user=request.user)
+        .values_list("phone_number", "user__username")
+    )
+    matches = {number: usernames_by_digits[digits]
+               for number, digits in digits_by_number.items() if digits in usernames_by_digits}
+    return Response({"matches": matches})
 
 # Call this function with a username, then it will return the first and last name of the user with that username.
 @api_view(['POST'])
-@permission_classes([])
 def get_name_with_username(request):
     username = request.data["username"]
 
@@ -288,7 +316,7 @@ def set_username(request):
 
     # Check if the new username already exists
     if User.objects.filter(username=new_username).exists():
-        return Response({"error": "This username is already taken."}, status=400)
+        return Response({"error": "This username is already taken. Choose a different username."}, status=400)
 
     # Update the user's username
     old_username = user.username
@@ -343,7 +371,7 @@ def set_display_name(request):
 @permission_classes([IsAuthenticated])
 def upload_profile_picture(request):
     if 'profile_picture' not in request.FILES:
-        return Response({"error": "No image uploaded."}, status=400)
+        return Response({"error": "No image was received. Choose a photo and upload it again."}, status=400)
 
     meta = UserMeta.objects.get(user=request.user)
     meta.profile_picture = request.FILES['profile_picture']
@@ -536,44 +564,35 @@ def fetch_buddy(request):
             firstname = meta.firstname
             lastname = meta.lastname
             level = getattr(meta, "level", None)
-            age = getattr(meta, "age", None)
-            sex = getattr(meta, "sex", None)
             interests = meta.interests.names() if hasattr(meta, 'interests') else []
             monthly_xp = getattr(meta, "monthly_xp", None)
             xp_carryover = getattr(meta, "xp_carryover", None)
             last_month_xp = getattr(meta, "last_month_xp", None)
             last_reset = getattr(meta, "last_reset", None)
             level_xp_requirement = meta.get_level_xp_requirement() if hasattr(meta, 'get_level_xp_requirement') else None
-            phone_number = getattr(meta, "phone_number", None)
         else:
             profile_picture = None
             firstname = bud.first_name or ""
             lastname = bud.last_name or ""
             level = None
-            age = None
-            sex = None
             interests = []
             monthly_xp = None
             last_month_xp = None
             last_reset = None
             xp_carryover = None
             level_xp_requirement = None
-            phone_number = None
         buddies.append(hide_private_stats({
             "username": bud.username,
             "firstname": firstname,
             "lastname": lastname,
             "profile_picture": profile_picture,
             "level": level,
-            "age": age,
-            "sex": sex,
             "interests": interests,
             "monthly_xp" : monthly_xp,
             "last_month_xp": last_month_xp,
             "last_reset" : last_reset,
             "xp_carryover": xp_carryover,
             "level_xp_requirement": level_xp_requirement,
-            "phone_number": phone_number,
         }, request.user, bud, meta))
     return Response({"requests": buddies})
 
@@ -593,6 +612,7 @@ def fetch_buddy_by_username(request):
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def fetch_all_users(request):
+    # Other users' phone numbers, ages and sex are not returned (#212)
     try:
         users = User.objects.select_related("usermeta").all()
         all_users = []
@@ -605,8 +625,6 @@ def fetch_all_users(request):
                 firstname = meta.firstname
                 lastname = meta.lastname
                 level = getattr(meta, "level", None)
-                age = getattr(meta, "age", None)
-                sex = getattr(meta, "sex", None)
                 interests = meta.interests.names() if hasattr(meta, "interests") else []
                 xp_carryover = getattr(meta, "xp_carryover", None)
                 monthly_xp = getattr(meta, "monthly_xp", None)
@@ -617,8 +635,6 @@ def fetch_all_users(request):
                 firstname = user.first_name or ""
                 lastname = user.last_name or ""
                 level = None
-                age = None
-                sex = None
                 interests = []
                 monthly_xp = None
                 last_month_xp = None
@@ -631,8 +647,6 @@ def fetch_all_users(request):
                 "lastname": lastname,
                 "profile_picture": profile_picture,
                 "level": level,
-                "age": age,
-                "sex": sex,
                 "interests": interests,
                 "monthly_xp" : monthly_xp,
                 "xp_carryover": xp_carryover,
@@ -643,7 +657,7 @@ def fetch_all_users(request):
         return Response({"users": all_users})
     except Exception as e:
         print("fetch_all_users error:", str(e))
-        return Response({"users": [], "error": str(e)}, status=500)
+        return Response({"users": [], "error": "We couldn't load account information because the service is temporarily unavailable. Please try again later."}, status=500)
 
 def allowed_to_access_full_profile(viewer, owner, meta):
     """Helper for fetch_user_by_username to check if a profile is viewable
@@ -677,13 +691,14 @@ def quests_on_profile(viewer, owner):
     wish to share on their profile such as quests shown to everyone, or buddies and return who should it be visible to
     only you quests never show
     """
-    access = [AccessibleBy.EVERYONE]
     if is_owner_or_buddy(viewer, owner):
-        access.append(AccessibleBy.FRIENDS)
+        visible = Q(access__in=[AccessibleBy.EVERYONE, AccessibleBy.FRIENDS])
+    else:
+        # Strangers only see quests shared with everyone once staff have approved them
+        visible = Q(access=AccessibleBy.EVERYONE, approved=True)
     # Quests made before created_by was added (migration 0011) only have the maker's username
     made_by_owner = Q(created_by=owner) | Q(created_by__isnull=True, user_name=owner.username)
-    return SubmittedQuest.objects.filter(
-        made_by_owner, is_shared=False, access__in=access).order_by("-id")
+    return SubmittedQuest.objects.filter(made_by_owner, visible, is_shared=False).order_by("-id")
 
 def favourites_on_profile(viewer, owner, request):
     """Helper for fetch_user_by_username
@@ -735,15 +750,14 @@ def buddy_request_status(viewer, other):
 
 
 @api_view(['POST'])
-@permission_classes([])
 def fetch_user_by_username(request):
     try:
         username = request.data.get("username")
         if not username:
-            return Response({"error": "Username not provided"}, status=400)
+            return Response({"error": "Enter a username to find an account."}, status=400)
         user = User.objects.filter(username=username).first()
         if not user:
-            return Response({"error": "User not found"}, status=404)
+            return Response({"error": "No account matches this username. Check the spelling and try again."}, status=404)
         meta = UserMeta.objects.filter(user=user).first()
         if meta:
             profile_picture = meta.profile_picture.url if getattr(meta, "profile_picture", None) else None
@@ -786,7 +800,7 @@ def fetch_user_by_username(request):
             "pronouns": pronouns,
             "bio": bio,
             "request_status": buddy_request_status(request.user, user),
-            "public_quests": ProfileQuestSerializer(quests_on_profile(request.user, user), many=True,
+            "public_quests": ProfilePageQuestSerializer(quests_on_profile(request.user, user), many=True,
                                                     context={"request": request}).data,
             "num_quests_completed": meta.num_quests_completed if meta else None,
             "monthly_xp": meta.monthly_xp if meta else None,
@@ -796,7 +810,7 @@ def fetch_user_by_username(request):
         return Response({"user": user_data})
     except Exception as e:
         print("fetch_user_by_username error:", str(e))
-        return Response({"user": None, "error": str(e)}, status=500)
+        return Response({"user": None, "error": "We couldn't load account information because the service is temporarily unavailable. Please try again later."}, status=500)
 
 
 SUGGESTION_LIMIT = 20
@@ -942,7 +956,7 @@ def set_preferred_notification_time(request):
 
 def streak_reminder_settings_response(meta):
     return Response({"enabled": meta.streak_reminders_enabled,
-                     "timezone": meta.timezone,
+                     "timezone": meta.streak_timezone,
                      "time": meta.pref_alert_time})
 
 
@@ -966,7 +980,7 @@ def set_streak_reminder_settings(request):
     if "timezone" in data:
         if not isinstance(data["timezone"], str) or data["timezone"] not in pytz.all_timezones_set:
             return Response({"response": "Unknown timezone."}, status=400)
-        meta.timezone = data["timezone"]
+        meta.streak_timezone = data["timezone"]
     if "time" in data:
         try:
             meta.pref_alert_time = datetime.strptime(data["time"], "%H:%M:%S").time()
@@ -986,10 +1000,10 @@ def set_phone_number(request):
     if not phone_number:
         return Response({"error": "Phone number is required."}, status=status.HTTP_400_BAD_REQUEST)
 
-    try:
-        phone_number = int(phone_number)
-    except ValueError:
-        return Response({"error": "Phone number must be a valid integer."}, status=status.HTTP_400_BAD_REQUEST)
+    # Keep the number as a string, so a leading zero isn't lost
+    phone_number = str(phone_number).strip()
+    if not (phone_number.isascii() and phone_number.isdigit() and len(phone_number) <= 15):
+        return Response({"error": "Phone number must be up to 15 digits. Enter digits only and try again."}, status=status.HTTP_400_BAD_REQUEST)
 
     meta.phone_number = phone_number
     meta.save()
@@ -999,7 +1013,8 @@ def set_phone_number(request):
 @api_view(['GET'])
 @permission_classes((IsAuthenticated,))
 def get_user_meta(request):
-    meta = UserMeta.objects.get(user=request.user)
+    # Accounts without a profile (e.g. made with createsuperuser) get a JSON 404 rather than an HTML 500 page
+    meta = get_object_or_404(UserMeta, user=request.user)
 
     serializer = UserMetaSerializer(instance=meta, context={'request': request})
     return Response(serializer.data)
@@ -1070,10 +1085,7 @@ def get_active_journeys(request):
         jsonObj = []
         for j in lst:
             data = JourneySerializer(instance=j, context={'request': request}).data
-            quests = []
-            for i in range(1, len(data["quests"])+1):
-                jq = JourneyQuests.objects.get(journey=j, order=i)
-                quests.append(jq.quest)
+            quests = [jq.quest for jq in JourneyQuests.objects.filter(journey=j).order_by("order")]
             Qserializer = QuestSerializer(quests, many=True, context={'request': request})
             data['quests'] = Qserializer.data
             jsonObj.append(data)
@@ -1081,13 +1093,8 @@ def get_active_journeys(request):
         print("number of submitted journeys user has active:" + str(len(lst)))
         for j in lst:
             data = SubmittedJourneySerializer(instance=j, context={'request': request}).data
-            quests = []
-            for i in range(1, len(data["quests"])+1):
-                try:
-                    jq = SubmittedJourneyQuests.objects.get(journey=j, order=i)
-                    quests.append(jq.quest)
-                except Exception as e:
-                    print("Could not find matching SubmittedJourneyQuest object for that quest.")
+            # Quest order can start at 0 or 1 depending on how the journey was made
+            quests = [jq.quest for jq in SubmittedJourneyQuests.objects.filter(journey=j).order_by("order")]
             Qserializer = QuestSerializer(quests, many=True, context={'request': request})
             data['quests'] = Qserializer.data
             print(str(data))
@@ -1151,55 +1158,26 @@ def remove_buddy(request):
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def get_profile(request):
-    # try:
-    #     username = request.data["username"]
-    #     user_meta = UserMeta.objects.get(user__username=username)
-    #     user_serializer = UserMetaSerializer(user_meta, context={'request': request})
-    #     queryset = SubmittedQuest.objects.filter(
-    #         user_name=username,
-    #         access__in=[1, 2],
-    #     )
-    #     public_quests = SubmittedQuestSerializer(queryset, many=True).data
-    #     start_of_month = now().replace(day=1)
-    #     monthly_completed = queryset.filter(submission_date__gte=start_of_month).count()
-    #     data = user_serializer.data
-    #     data['public_quests'] = public_quests
-    #     data['quests_completed_this_month'] = monthly_completed
-    #     return Response(data, status=200)
-    # except Exception as e:
-    #     print(e)
-    #     return Response({"response": "something went wrong"}, status=400)
-    username = request.data.get("user")
-    friend = request.data.get("username")
+    """ Return the quests the requesting user is allowed to see on another user's profile.
+    The user themself and their buddies see quests shared with everyone or with friends.
+    Anyone else only sees quests shared with everyone that staff have approved in the Django
+    admin, so unreviewed quests aren't shown to strangers. Private quests are never shown.
+    """
+    username = request.data.get("username")
     if not username:
-        return Response({"requests": []})
-    try:
-        user = User.objects.get(username=username)
-    except User.DoesNotExist:
-        return Response({"requests": []})
-    possible = user.buddy.all()
-    buddies = []
-    for bud in possible:
-        if bud.username == username:
-            try:
-                meta = UserMeta.objects.get(user=bud)
-                profile_picture = meta.profile_picture.url if getattr(meta, "profile_picture", None) else None
-                firstname = meta.firstname
-                lastname = meta.lastname
-                level = meta.level if hasattr(meta, "level") else None
-            except UserMeta.DoesNotExist:
-                profile_picture = None
-                firstname = bud.first_name or ""
-                lastname = bud.last_name or ""
-                level = None
-            buddies.append({
-                "username": bud.username,
-                "firstname": firstname,
-                "lastname": lastname,
-                "profile_picture": profile_picture,
-                "level": level,
-            })
-    return Response({"requests": buddies})
+        return Response({"response": "Enter a username to find an account."}, status=400)
+
+    # Match quests on created_by rather than the stored user_name, which goes stale when a user changes their username
+    owner = get_object_or_404(User, username=username)
+
+    if request.user == owner or request.user.buddy.filter(pk=owner.pk).exists():
+        visible = Q(access__in=[AccessibleBy.EVERYONE, AccessibleBy.FRIENDS])
+    else:
+        visible = Q(access=AccessibleBy.EVERYONE, approved=True)
+
+    queryset = SubmittedQuest.objects.filter(visible, created_by=owner)
+    public_quests = ProfileQuestSerializer(queryset, many=True).data
+    return Response({"public_quests": public_quests}, status=200)
 
 
 @api_view(['GET'])
@@ -1210,22 +1188,6 @@ def get_coins(request):
         return Response({"coins": usermeta.coins}, status=200)
     except UserMeta.DoesNotExist:
         return Response({"response": "user's meta doesnt exist for some reason"}, 400)
-
-
-@api_view(['POST'])
-@permission_classes([IsAuthenticated])
-def set_user_interests(request):
-    """ Given a request that specifies a user and a list of interests, update the
-    corresponding user meta to reflect those interests.
-    """
-    # Obtain the user meta object for the user in the request
-    meta = UserMeta.objects.get(user=request.user)
-
-    # Set the interests of this user to be the ineterests specified within the request
-    meta.interests = request.data["interests"]
-    meta.save()
-
-    return Response({"interests": meta.interests})
 
 
 @api_view(['GET'])
@@ -1325,7 +1287,7 @@ def delete_playlist_quest(request, quest_id):
             # A one-item list, as this used to return: the App Store build (1.4) shows "Removed from
             # your playlist" only when the response has a length. The current app only checks for errors.
             return Response(["Success: successfully removed"])
-    return Response({"error": "Trying to delete a quest not in playlist"})
+    return Response({"error": "This quest is no longer in your playlist. Refresh your playlist to see the latest items."})
 
 
 @api_view(['GET'])
@@ -1363,7 +1325,7 @@ def delete_playlist_journey(request, journey_id):
         if playlist_object.journey == journey:
             playlist_object.delete()
             return Response({"success": "Journey removed from playlist"})
-    return Response({"error": "Journey not found in playlist"})
+    return Response({"error": "This journey is no longer in your playlist. Refresh your playlist to see the latest items."})
 
 
 @api_view(['POST'])
@@ -1405,7 +1367,7 @@ def add_shared_user_quest(request, quest_id):
         return Response({"success": "successfully added"})
     except Exception as e:
         print(f"Error saving shared quest: {str(e)}")
-        return Response({"error": "Failed to add quest to user's submitted quests"})
+        return Response({"error": "We couldn't add this shared quest to your Received Quests. Please try again later."})
 
 
 @api_view(['DELETE'])
@@ -1442,23 +1404,120 @@ def get_user_email(request):
         return Response({"success": "Failure"})
 
 
+# Password reset rate limits
+RESET_EMAIL_COOLDOWN_SECONDS = 60     # min time between reset emails to the same address (60 sec)
+RESET_IP_MAX_REQUESTS = 5             # max reset requests per IP...
+RESET_IP_WINDOW_SECONDS = 60 * 60     # ...within this window (1hr)
+
+
+def _client_ip(request):
+    # On Heroku, the router appends the real client IP as the last X-Forwarded-For entry
+    forwarded = request.META.get('HTTP_X_FORWARDED_FOR')
+    if forwarded:
+        return forwarded.split(',')[-1].strip()
+    return request.META.get('REMOTE_ADDR', '')
+
+
+def _rate_limited_response(retry_after):
+    response = JsonResponse({'response': 'RateLimited', 'retry_after': retry_after}, status=429)
+    response['Retry-After'] = str(retry_after)
+    return response
+
+
+def _over_limit(key, max_requests, window_seconds):
+    """Count one request against key and return True once there are more than
+    max_requests within window_seconds."""
+    cache.add(key, 0, window_seconds)
+    return cache.incr(key) > max_requests
+
+
+LOGIN_IP_MAX_FAILURES = 20            # max failed logins per IP...
+LOGIN_USER_MAX_FAILURES = 10          # ...or per username, so guessing one account from many IPs is limited too...
+LOGIN_WINDOW_SECONDS = 15 * 60        # ...within this window (15 min)
+REGISTER_IP_MAX_REQUESTS = 10         # max registrations per IP...
+REGISTER_IP_WINDOW_SECONDS = 60 * 60  # ...within this window (1hr)
+
+
+@api_view(['POST'])
+@permission_classes([])
+# No authentication, so an old or expired token sent along can't stop someone logging in
+@authentication_classes([])
+def login(request):
+    # People can sign in with their username or their email address (either is matched
+    # case-insensitively). Newer apps send it as "identifier", older ones as "username".
+    identifier = str(request.data.get('identifier') or request.data.get('username') or '').strip()
+    account = (User.objects.filter(username__iexact=identifier).first()
+               or User.objects.filter(email__iexact=identifier).first()) if identifier else None
+    username = account.username if account else identifier
+    ip_key = f'login:ip:{_client_ip(request)}'
+    user_key = f'login:user:{hashlib.sha256(username.lower().encode()).hexdigest()}'
+    if cache.get(ip_key, 0) >= LOGIN_IP_MAX_FAILURES or cache.get(user_key, 0) >= LOGIN_USER_MAX_FAILURES:
+        return _rate_limited_response(LOGIN_WINDOW_SECONDS)
+
+    serializer = AuthTokenSerializer(data={'username': username, 'password': request.data.get('password')},
+                                     context={'request': request})
+    if not serializer.is_valid():
+        # Only failed attempts count towards the limits
+        _over_limit(ip_key, LOGIN_IP_MAX_FAILURES, LOGIN_WINDOW_SECONDS)
+        _over_limit(user_key, LOGIN_USER_MAX_FAILURES, LOGIN_WINDOW_SECONDS)
+        # Django refuses to log in inactive users. Say why only when the password is right,
+        # so this can't be used to check which usernames exist.
+        user = User.objects.filter(username=username).first()
+        if user and not user.is_active and user.check_password(request.data.get('password') or ''):
+            return Response({'response': 'NotActivated'}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+    user = serializer.validated_data['user']
+    token = issue_token(user)
+    # The username lets an app that signed in with an email address know whose account it is
+    return Response({'token': token.key, 'username': user.username})
+
+
+@api_view(['POST'])
+def logout(request):
+    # Delete the token on the server, so it stops working even if a copy was kept somewhere
+    request.auth.delete()
+    return Response({'response': 'Logged out'})
+
+
 @csrf_exempt
 def reset_password(request):
     if request.method == 'POST':
         data = json.loads(request.body)
         email = data.get('email')
-        # Find the user by email
+        if not email:
+            return JsonResponse({'response': 'Unsuccessful'}, status=400)
+
+        # Limit total requests per IP (counts requests for emails without an account too,
+        # so attackers can't quickly check which emails are registered)
+        ip_key = f'reset_password:ip:{_client_ip(request)}'
+        cache.add(ip_key, 0, RESET_IP_WINDOW_SECONDS)
+        if cache.incr(ip_key) > RESET_IP_MAX_REQUESTS:
+            return _rate_limited_response(RESET_IP_WINDOW_SECONDS)
+
+        # Only one reset request per address per cooldown, whether or not it has an account,
+        # so the cooldown doesn't reveal which emails are registered.
+        # cache.add returns False if the key already exists
+        email_hash = hashlib.sha256(email.strip().lower().encode()).hexdigest()
+        email_key = f'reset_password:email:{email_hash}'
+        if not cache.add(email_key, True, RESET_EMAIL_COOLDOWN_SECONDS):
+            return _rate_limited_response(RESET_EMAIL_COOLDOWN_SECONDS)
+
+        # Find the user by email. Unknown emails get the same response as registered ones,
+        # so this endpoint can't be used to check who has an account.
         try:
             user = User.objects.get(email=email)
         except User.DoesNotExist:
-            return JsonResponse({'response': 'Unsuccessful'}, status=400)
+            return JsonResponse({'response': 'Successful'})
 
         # Generate a password reset token
         token = default_token_generator.make_token(user)
         uidb64 = urlsafe_base64_encode(force_bytes(user.pk))
 
         # Send email with password reset link
-        reset_link = f'https://thrive-testing.herokuapp.com/api/auth/reset/{uidb64}/{token}/'
+        # Link back to the server that received the request (dev, prod or local), since the
+        # token only works against that server's database
+        reset_link = request.build_absolute_uri(reverse('password_reset_confirm', args=[uidb64, token]))
         send_mail(
             'Password Reset',
             f'''
@@ -1582,14 +1641,20 @@ This endpoint will update the pending email field in the UserMeta model.
 @permission_classes([IsAuthenticated])
 def request_email_change(request):
     user = request.user
-    new_email = request.data.get('new_email')
+    new_email = str(request.data.get('new_email') or '').strip()
 
     if not new_email:
         return Response({"error": "Please enter a new email address."}, status=400)
 
+    # Check if email is in a valid form
+    try:
+        validate_email(new_email)
+    except DjangoValidationError:
+        return Response({"error": "Please enter a valid email address."}, status=400)
+
     # Check if the new email is already in use
     if User.objects.filter(email=new_email).exists():
-        return Response({"error": "This email is already in use."}, status=400)
+        return Response({"error": "This email is already in use. Use a different email address or sign in to the existing account."}, status=400)
 
     # Update the pending email in UserMeta
     user_meta = UserMeta.objects.get(user=user)

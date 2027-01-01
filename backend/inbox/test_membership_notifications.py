@@ -94,7 +94,7 @@ class MembershipNotificationTests(APITestCase):
                                                 message_type=Message.MessageType.SYSTEM).count(), 1)
         self.send.assert_not_called()  # no second "has left" push
 
-    def test_leave_that_deletes_chat_still_notifies_remaining_recipient(self):
+    def test_leave_that_deletes_chat_notifies_no_one(self):
         # Capture the original UUID: deleting a Django model clears its primary key.
         self.chat.members.remove(self.other)
         chat_id = self.chat.pk
@@ -102,8 +102,8 @@ class MembershipNotificationTests(APITestCase):
         response = self.client.delete(reverse('api-leave-chat', args=[chat_id]))
         self.assertEqual(response.status_code, 200)
         self.assertFalse(Chat.objects.filter(pk=chat_id).exists())
-        self.assert_pushes([self.admin], 'chat_member_left',
-                           'member has left the chat', chat_id)
+        # The chat is gone, so there's nothing for the remaining person to open
+        self.send.assert_not_called()
 
     def test_removal_that_deletes_chat_succeeds_without_notifying_actor(self):
         # With only the actor left, there are no eligible notification recipients.

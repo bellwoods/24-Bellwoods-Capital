@@ -2,6 +2,7 @@ from datetime import time
 
 from django.db import models
 from django.contrib.auth.models import AbstractUser
+from .timezones import validate_streak_timezone
 from journeys.models import Journey, Quest, SubmittedQuest, HistoricalQuest, HistoricalJourney, SubmittedJourney, LockedQuest, AIGeneratedUserQuest
 
 # Allows users to be taggable
@@ -18,7 +19,7 @@ class UserTagScore(models.Model):
 # Create your models here.
 class User(AbstractUser):
     username = models.CharField(max_length=100, unique=True)
-    email = models.CharField(max_length=100, unique=True)
+    email = models.EmailField(max_length=100, unique=True)
     password = models.CharField(max_length=100)
     buddy = models.ManyToManyField("User", blank=True, related_name="buddies")
     active_journeys = models.ManyToManyField(Journey, related_name="journey", blank=True)
@@ -80,6 +81,11 @@ class ProfileVisibility(models.TextChoices):
 
 class UserMeta(models.Model):
     user = models.OneToOneField(User, on_delete=models.CASCADE)
+    # IANA timezone name (e.g. "America/Toronto") that streak days and pref_alert_time are measured in.
+    # Saved at sign-up and by set_streak_reminder_settings; requests that send X-Timezone use that instead.
+    streak_timezone = models.CharField(
+        max_length=64, default='UTC', validators=[validate_streak_timezone]
+    )
     profile_picture = models.ImageField(upload_to='assets/profile_pics/', blank=True, null=True)
     pending_email = models.EmailField(max_length=100, blank=True, null=True)
     firstname = models.TextField()
@@ -92,8 +98,6 @@ class UserMeta(models.Model):
                                           default=ProfileVisibility.PUBLIC)
     pref_alert_time = models.TimeField(auto_now=False, auto_now_add=False,
                                        default=time(hour=9, minute=0, second=0))
-    # IANA timezone name (e.g. "America/Toronto") that pref_alert_time and streak days are measured in
-    timezone = models.CharField(max_length=64, default='America/Toronto')
     streak_reminders_enabled = models.BooleanField(default=True)
     num_quests_completed = models.IntegerField(default=0)
     level = models.IntegerField(default=1)

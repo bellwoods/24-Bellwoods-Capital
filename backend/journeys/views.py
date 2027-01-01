@@ -1,6 +1,8 @@
 import base64
 import math
 import datetime as dt
+import logging
+import threading
 
 #used for making images for ai generated quest
 from PIL import Image, ImageDraw, ImageFont
@@ -15,16 +17,21 @@ from django.utils import timezone
 
 from django.core.files.base import ContentFile
 from django.db import transaction
-from django.shortcuts import redirect, render
+from django.shortcuts import get_object_or_404, redirect, render
 from django.db.models import Q
 from rest_framework import status, generics
 
 from rest_framework.decorators import api_view, permission_classes
-from rest_framework.permissions import SAFE_METHODS, AllowAny, BasePermission, IsAuthenticated
+from rest_framework.exceptions import PermissionDenied
+from rest_framework.fields import BooleanField
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 
 from questdata.models import QuestCompletion, SubmittedQuestCompletion
 from chatbot.services.clients import client
+from chatbot.services.usage import AIGenerationFailed, bounded_text, reserve_usage
+from django.conf import settings
+from HappinessAppApi.permissions import IsStaffOrReadOnly
 from .models import *
 from .serializers import *
 from users.models import User, UserTagScore, JourneyLog, QuestLog, Playlist_Object, User_Playlist_Object, UserMeta
@@ -67,7 +74,7 @@ def create_model_input(user):
 
     #Get old ai generated quests so that they don't repeatedly get the same quest
     past_quests = AIGeneratedUserQuest.objects.filter(user_name=user.username).order_by("-generated_date")[:3]
-    past_titles = [q.name for q in past_quests]
+    past_titles = [bounded_text(q.name, 128) for q in past_quests]
 
     avoid_string = generate_content_string(past_titles)
 
@@ -87,10 +94,10 @@ def create_model_input(user):
 
 
     for quest_completion in user_quest_completions:
-        quest_instructions.append(quest_completion.quest.instructions)
+        quest_instructions.append(bounded_text(quest_completion.quest.instructions, settings.AI_QUEST_REFERENCE_BYTES))
 
     for user_submitted_quest_completion in user_submitted_quest_completions:
-        quest_instructions.append(user_submitted_quest_completion.quest.instructions)
+        quest_instructions.append(bounded_text(user_submitted_quest_completion.quest.instructions, settings.AI_QUEST_REFERENCE_BYTES))
 
     #How experienced the user is determines how hard we want to make the quest
     user_level = get_user_progress_level(user)
@@ -167,16 +174,20 @@ def generate_ai_quests(user):
 
     results = []
     model_input = create_model_input(user)
-    responses = client.responses.parse(
-        model="gpt-4.1-mini",
-        input=model_input,
-        text_format=AIOutputList
-    )
-
-    parsed_quests = responses.output_parsed
-
-    generated_quest_data = parsed_quests.results
-
+    reserve_usage(user, 'quests')
+    try:
+        responses = client.responses.parse(
+            model="gpt-4.1-mini",
+            input=model_input,
+            text_format=AIOutputList,
+            max_output_tokens=settings.AI_QUEST_OUTPUT_TOKENS,
+        )
+        generated_quest_data = responses.output_parsed.results
+        if not generated_quest_data:
+            raise ValueError('No quests returned')
+    except Exception:
+        logging.getLogger(__name__).exception('AI quest generation failed')
+        raise AIGenerationFailed()
 
     # Picking the end of the range this way ensures that even if the model doesn't generate as many quests,
     # the code will still work
@@ -229,6 +240,11 @@ def get_ai_generated_quests(request):
 @permission_classes([IsAuthenticated])
 def generate_new_ai_quests(request):
     user = request.user
+    if request.data:
+        return Response({'error': 'Quest generation does not accept request fields.'}, status=400)
+
+    # Generate first: a rejected or failed request must not deactivate existing quests.
+    generation_results = generate_ai_quests(user)
     
     # Deactivate existing active quests for today 
     current_day_midnight = timezone.now().replace(hour=0, minute=0, second=0, microsecond=0)
@@ -236,10 +252,7 @@ def generate_new_ai_quests(request):
         user_name=user.username, 
         active=True,
         generated_date__gte=current_day_midnight
-    ).update(active=False)
-    
-    # Generate new quests
-    generation_results = generate_ai_quests(user)
+    ).exclude(pk__in=[quest.pk for quest in generation_results]).update(active=False)
     
     serialized_data = []
     for ai_quest in generation_results:
@@ -257,13 +270,13 @@ def derive_filtering_q_object(form_data: QuestFilteringForm):
     types_q_result = Q()
     if form_data.is_valid():
         cleaned_data = form_data.cleaned_data
-        if a := cleaned_data.get("min_difficulty"):
+        if (a := cleaned_data.get("min_difficulty")) is not None:
             q_result &= Q(difficulty__gte=a)
-        if a := cleaned_data.get('max_difficulty'):
+        if (a := cleaned_data.get('max_difficulty')) is not None:
             q_result &= Q(difficulty__lte=a)
-        if a := cleaned_data.get('min_estimated_time'):
+        if (a := cleaned_data.get('min_estimated_time')) is not None:
             q_result &= Q(estimated_time__gte=a)
-        if a := cleaned_data.get('max_estimated_time'):
+        if (a := cleaned_data.get('max_estimated_time')) is not None:
             q_result &= Q(estimated_time__lte=a)
 
         if a := cleaned_data.get('name_contains'):
@@ -273,28 +286,14 @@ def derive_filtering_q_object(form_data: QuestFilteringForm):
 
         if types := cleaned_data.get('quest_types'):
             for q_type in types:
-                corresponding_label = convert_label_to_type_key(q_type)
-                types_q_result |= Q(type=corresponding_label)
+                types_q_result |= Q(type=q_type)
 
     return q_result & types_q_result
 
 
-#Endpoint to get all non-builtin types of quests
-@api_view(['GET'])
-def all_selectable_types(request):
-    all_types = get_all_quest_types()
-
-    return Response(all_types, 200)
-
-class ReadOnlyUnlessStaff(BasePermission):
-    """Anyone can read the app's own quests and journeys, but only staff can add, change or delete them."""
-
-    def has_permission(self, request, view):
-        return request.method in SAFE_METHODS or bool(request.user and request.user.is_staff)
-
 # Endpoint for all journeys
 @api_view(['GET', 'POST'])
-@permission_classes([ReadOnlyUnlessStaff])
+@permission_classes([IsStaffOrReadOnly])
 def journeys(request):
     if request.method == "GET":
         try:
@@ -315,22 +314,22 @@ def journeys(request):
         except Exception as e:
             print(e)
             return Response({
-                "error": "Something went wrong"
+                "error": "We couldn't load journeys because the service is temporarily unavailable. Please try again later."
             })
     else:
         serializer = JourneySerializer(
             data=request.data, context={'request': request})
-        if serializer.is_valid():
-            serializer.save()
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
         return Response(serializer.data)
 
 
 # Endpoints for a specific journey
 @api_view(['GET', 'PUT', 'DELETE'])
-@permission_classes([ReadOnlyUnlessStaff])
+@permission_classes([IsStaffOrReadOnly])
 def journey(request, jid):
     if request.method == "GET":  # Return a journey
-        j = Journey.objects.get(id=jid)
+        j = get_object_or_404(Journey, id=jid)
         Jserializer = JourneySerializer(
             instance=j, context={'request': request})
         lst = j.quests.all()
@@ -340,14 +339,14 @@ def journey(request, jid):
         data['quests'] = Qserializer.data
         return Response(data)
     elif request.method == "PUT":  # Update info for a journey
-        j = Journey.objects.get(id=jid)
+        j = get_object_or_404(Journey, id=jid)
         serializer = JourneySerializer(
             instance=j, data=request.data, context={'request': request})
-        if serializer.is_valid():
-            serializer.save()
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
         return Response(serializer.data)
     else:  # Delete a journey
-        j = Journey.objects.get(id=jid)
+        j = get_object_or_404(Journey, id=jid)
         deleted = JourneySerializer(
             instance=j, context={'request': request}).data
         j.delete()
@@ -356,25 +355,25 @@ def journey(request, jid):
 
 # Endpoints for quests within a journey
 @api_view(['GET', 'POST'])
-@permission_classes([ReadOnlyUnlessStaff])
+@permission_classes([IsStaffOrReadOnly])
 def quests(request, jid):
+    j = get_object_or_404(Journey, id=jid)
     if request.method == "GET":  # Return all the quests in a journey
-        j = Journey.objects.get(id=jid)
         lst = j.quests.all()
         serializer = QuestSerializer(
             lst, many=True, context={'request': request})
         return Response(serializer.data)
     else:  # Add a quest to the table.
-        q = Quest(name=request.data["name"],
-                  description=request.data["description"])
-        q.save()
+        serializer = QuestCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        q = Quest.objects.create(**serializer.validated_data)
         serializer = QuestSerializer(instance=q, context={'request': request})
         return Response(serializer.data)
 
 
 # Endpoints for a specific quest
 @api_view(['GET', 'PUT', 'DELETE'])
-@permission_classes([ReadOnlyUnlessStaff])
+@permission_classes([IsStaffOrReadOnly])
 def quest(request, *args, **kwargs):
     # Note: usually qid would be listed as a parameter of this view, however there
     # is a slight bug that does not allow this function to work without providing the jid of the
@@ -384,18 +383,18 @@ def quest(request, *args, **kwargs):
     qid = kwargs.get('qid')
 
     if request.method == "GET":  # Return a specific quest
-        q = Quest.objects.get(id=qid)
+        q = get_object_or_404(Quest, id=qid)
         Qserializer = QuestSerializer(instance=q, context={'request': request})
         return Response(Qserializer.data)
     elif request.method == "PUT":  # Update the information of that quest
-        q = Quest.objects.get(id=qid)
+        q = get_object_or_404(Quest, id=qid)
         serializer = QuestSerializer(
             instance=q, data=request.data, context={'request': request})
-        if serializer.is_valid():
-            serializer.save()
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
         return Response(serializer.data)
     else:  # Delete the quest object
-        q = Quest.objects.get(id=qid)
+        q = get_object_or_404(Quest, id=qid)
         deleted = QuestSerializer(
             instance=q, context={'request': request}).data
         q.delete()
@@ -408,6 +407,11 @@ def get_featured_quests(request):
     user = request.user
     result = []
     form_data = QuestFilteringForm(request.GET)
+    if not form_data.is_valid():
+        return Response(
+            {"error": form_data.errors.get_json_data()},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
     filtering_q_object = derive_filtering_q_object(form_data)
     builtin_quests = Quest.objects.filter(filtering_q_object).exclude(
         id__in=user.hidden_quests.values_list('id', flat=True)
@@ -416,26 +420,27 @@ def get_featured_quests(request):
     result.extend(builtin_quests)
     result.extend(user.unlocked_quests.filter(filtering_q_object))
     random.shuffle(result)
-    quest_ids = [quest.id for quest in builtin_quests]
-    playlist_quest_ids = set()
-    if quest_ids:
-        playlist_quest_ids.update(
-            Playlist_Object.objects.filter(user=user, quest_id__in=quest_ids)
-            .values_list('quest_id', flat=True)
-        )
-        playlist_quest_ids.update(
-            User_Playlist_Object.objects.filter(user=user, quest_id__in=quest_ids)
-            .values_list('quest_id', flat=True)
-        )
+    # Built-in and user quests are separate tables whose ids can overlap, so each is
+    # checked against its own playlist (#129)
+    builtin_ids = [q.id for q in result if isinstance(q, Quest)]
+    submitted_ids = [q.id for q in result if isinstance(q, SubmittedQuest)]
+    builtin_playlist_ids = set(
+        Playlist_Object.objects.filter(user=user, quest_id__in=builtin_ids)
+        .values_list('quest_id', flat=True)
+    ) if builtin_ids else set()
+    user_playlist_ids = set(
+        User_Playlist_Object.objects.filter(user=user, quest_id__in=submitted_ids)
+        .values_list('quest_id', flat=True)
+    ) if submitted_ids else set()
     serialized = []
     for quest_data in result:
         if isinstance(quest_data, Quest):
             quest_serialized = QuestSerializer(quest_data).data
-            quest_serialized['is_playlist'] = quest_data.id in playlist_quest_ids
+            quest_serialized['is_playlist'] = quest_data.id in builtin_playlist_ids
             quest_serialized['is_user_quest'] = False
         elif isinstance(quest_data, SubmittedQuest):
             quest_serialized = SubmittedQuestSerializer(quest_data).data
-            quest_serialized['is_playlist'] = quest_data.id in playlist_quest_ids
+            quest_serialized['is_playlist'] = quest_data.id in user_playlist_ids
             quest_serialized['is_user_quest'] = False
         elif isinstance(quest_data, LockedQuest):
             quest_serialized = LockedQuestSerializer(
@@ -486,10 +491,8 @@ def get_user_quests(request):
     quest_ids = [quest.id for quest in quests_list if hasattr(quest, 'id')]
     playlist_quest_ids = set()
     if quest_ids:
-        playlist_quest_ids.update(
-            Playlist_Object.objects.filter(user=user, quest_id__in=quest_ids)
-            .values_list('quest_id', flat=True)
-        )
+        # Only the user-quest playlist: built-in playlist entries are Quest ids, which
+        # can match a SubmittedQuest id without being the same quest (#129)
         playlist_quest_ids.update(
             User_Playlist_Object.objects.filter(user=user, quest_id__in=quest_ids)
             .values_list('quest_id', flat=True)
@@ -528,33 +531,80 @@ def shared_quests(request):
     return Response(serialized)
 
 
-# Endpoint for re-ordering quests in a journey (currently not used)
-@api_view(['GET'])
-@permission_classes(())
+# Reorder helper shared by built-in and submitted journeys, which use different
+# models and separate routes because their IDs may overlap.
+def _reorder_journey_quests(request, journey, journey_quest_model, success_response):
+    raw_ids = request.data.get('ids')
+    if not isinstance(raw_ids, str) or not raw_ids.strip():
+        return Response({"ids": "This field is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        quest_ids = [int(value.strip()) for value in raw_ids.split(',')]
+    except ValueError:
+        return Response({"ids": "Provide comma-separated quest IDs."}, status=status.HTTP_400_BAD_REQUEST)
+
+    if any(quest_id <= 0 for quest_id in quest_ids) or len(set(quest_ids)) != len(quest_ids):
+        return Response({"ids": "Quest IDs must be positive and unique."},
+                        status=status.HTTP_400_BAD_REQUEST)
+
+    journey_quests = list(journey_quest_model.objects.filter(journey=journey).order_by('order'))
+    quests_by_id = {journey_quest.quest_id: journey_quest for journey_quest in journey_quests}
+    if any(quest_id not in quests_by_id for quest_id in quest_ids):
+        return Response({"ids": "All quest IDs must belong to this journey."},
+                        status=status.HTTP_400_BAD_REQUEST)
+
+    requested_ids = set(quest_ids)
+    reordered_quests = [quests_by_id[quest_id] for quest_id in quest_ids]
+    reordered_quests.extend(
+        journey_quest for journey_quest in journey_quests
+        if journey_quest.quest_id not in requested_ids
+    )
+    temporary_order_start = max((journey_quest.order for journey_quest in journey_quests), default=0)
+    temporary_order_start += len(journey_quests) + 1
+
+    with transaction.atomic():
+        for index, journey_quest in enumerate(journey_quests):
+            journey_quest_model.objects.filter(pk=journey_quest.pk).update(
+                order=temporary_order_start + index
+            )
+        for index, journey_quest in enumerate(reordered_quests):
+            journey_quest_model.objects.filter(pk=journey_quest.pk).update(order=index)
+
+    return success_response
+
+
+# Endpoint for re-ordering quests in a built-in journey.
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
 def re_order(request, jid):
-    j = Journey.objects.get(id=jid)
-    lst = j.quests.all()
-    quests = QuestSerializer(lst, many=True, context={'request': request}).data
-    new_order = request.GET.get('ids', '').split(',')
+    if not request.user.is_staff:
+        return Response({"detail": "Only staff can reorder built-in journeys."},
+                        status=status.HTTP_403_FORBIDDEN)
 
-    for i in range(len(new_order)):
-        qset = quests.filter(id=int(new_order[i]))
-        if not qset:
-            continue
-        q = qset.first()
-        q.order = i
-        q.save()
+    journey = get_object_or_404(Journey, id=jid)
+    return _reorder_journey_quests(
+        request,
+        journey,
+        JourneyQuests,
+        redirect("/api/journeys/" + str(jid)),
+    )
 
-    return redirect("/api/journeys/" + str(jid))
 
-@api_view(["GET"])
-def is_favourited_j(request, jid):
-    favourited, user = False, request.user
-    typ = ContentType.objects.get_for_model(Journey)
-    hjourney = HistoricalJourney.objects.filter(journey_id=jid,content_type=typ,user=user).first()
-    if hjourney is not None:
-        favourited = hjourney.favourited
-    return Response({"Favourited": favourited})
+# User-created journeys have their own route to avoid collisions with built-in IDs.
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def re_order_submitted(request, jid):
+    journey = get_object_or_404(SubmittedJourney, id=jid)
+    if not request.user.is_staff and journey.created_by_id != request.user.pk:
+        return Response({"detail": "Only the journey owner or staff can reorder its quests."},
+                        status=status.HTTP_403_FORBIDDEN)
+
+    return _reorder_journey_quests(
+        request,
+        journey,
+        SubmittedJourneyQuests,
+        Response({"detail": "Quest order updated."}, status=status.HTTP_200_OK),
+    )
 
 @api_view(["POST"])
 def unfavourite_journey(request, jid, submitted):
@@ -567,61 +617,29 @@ def unfavourite_journey(request, jid, submitted):
         historical_journey = HistoricalJourney.objects.filter(
             journey_id=jid,
             user=request.user,
-            content_type=content_type
+            content_type=content_type,
+            favourite=True
         ).first()
         if historical_journey:
-            historical_journey.delete()
+            # The record also remembers whether the user completed the journey, so keep it
+            historical_journey.favourite = False
+            historical_journey.save()
             return Response({"success": "Success", "message": "Journey removed from favourites"})
         else:
-            return Response({"success": "Failed", "error": "Journey not found in favourites"})
+            return Response({"success": "Failed", "error": "This journey is no longer in your favourites. Refresh your favourites to see the latest items."})
     except Exception as e:
         print(f"Error in unfavourite_journey: {str(e)}")
-        return Response({"success": "Failed", "error": str(e)})
+        return Response({"success": "Failed", "error": "We couldn't remove this journey from your favourites. Refresh your favourites and try again."})
 
 @api_view(["POST"])
 def favourite_journey(request, jid, submitted):
-    submitted_bool = submitted.lower() == 'true'
-    if submitted_bool:
-        return fav_create_hist_submitted(request, jid, True)
-    else:
-        return fav_create_hist(request, jid, True)
-
-def fav_create_hist_submitted(request, jid, favourited):
+    model = SubmittedJourney if submitted.lower() == 'true' else Journey
     try:
-        typ = ContentType.objects.get_for_model(SubmittedJourney)
-        create_def = {'favourite': favourited}
-        obj, created = HistoricalJourney.objects.update_or_create(
-            journey_id=jid, content_type=typ, user=request.user, defaults=create_def)
-        if created:
-            journ = SubmittedJourney.objects.get(id=jid)
-            obj.user = request.user
-            obj.content_type = typ
-            obj.journey = journ
-            obj.journey_id = jid
-            obj.completed = False
-            obj.unlocked = True
-            obj.save()
-    except Exception as e:
-        return Response({"success": "Failed"})
-    return Response({"success": "Success"})
-
-def fav_create_hist(request, jid, favourited):
-    """ Helper function that sets fields for a historical journey for
-    favouriting/unfavouriting a journey"""
-    try:
-        typ = ContentType.objects.get_for_model(Journey)
-        create_def = {'favourite': favourited}
-        obj, created = HistoricalJourney.objects.update_or_create(
-            journey_id=jid,content_type=typ,user=request.user,defaults=create_def,)
-        if created:
-            journ = Journey.objects.get(id=jid)
-            obj.user = request.user
-            obj.content_type = typ
-            obj.journey = journ
-            obj.journey_id = jid
-            obj.completed = False
-            obj.unlocked = True
-            obj.save()
+        if not model.objects.filter(id=jid).exists():
+            return Response({"success": "Failed"})
+        HistoricalJourney.objects.update_or_create(
+            journey_id=jid, content_type=ContentType.objects.get_for_model(model), user=request.user,
+            defaults={'favourite': True})
     except Exception as e:
         return Response({"success": "Failed"})
     return Response({"success": "Success"})
@@ -675,51 +693,6 @@ def get_created_journeys(request):
 
     return Response(data=serialized, status=status.HTTP_200_OK)
 
-# Endpoint for user creating a journey
-@api_view(['GET', 'POST'])
-@permission_classes(())
-def submit_journeys(request):
-    if request.method == "GET":  # Get a user-created journey
-        journeys = SubmittedJourney.objects.all()
-        serializer = SubmittedJourneySerializer(
-            journeys, many=True, context={'request': request})
-        return Response(data=serializer.data, status=status.HTTP_200_OK)
-    else:  # Add new user-created journey to database
-        jserializer = SubmittedJourneySerializer(
-            data=request.data, context={'request': request})
-        questsss = []  # Will be a list of qdata which we will use later.
-        for q in request.data.get("quests"):  # Expecting a list of quest names.
-            # Get quest associated with the q and its data.
-            quest = Quest.objects.get(name=q)
-            qdata = QuestSerializer(instance=quest, context={'request': request}).data
-            if qdata == {} or qdata["name"] == "" or qdata["description"] == "":
-                pass  # Ignore empty name/description/data.
-            else:
-                qdata["email"] = request.data.get("email")
-                qdata["user_name"] = request.data.get("user_name")
-                # Might be missing extra fields for the submitted quest??
-                questsss.append(qdata)
-        qserializer = SubmittedQuestSerializer(
-            data=questsss, many=True, context={'request': request})
-        if jserializer.is_valid() and qserializer.is_valid():
-            new_journey = jserializer.save()
-            # new_journey = SubmittedJourney.objects.get(name=jserializer.validated_data.get("name"),
-            #                                            description=jserializer.validated_data.get("description"))
-            new_id = new_journey.pk
-            # Reminder: questsss is a list of qdata.
-            for q in questsss:
-                q["journey"] = new_journey.pk
-                qserializer = SubmittedQuestSerializer(
-                    data=q, context={'request': request})
-                if qserializer.is_valid():
-                    qserializer.save()
-                else:
-                    return Response(qserializer.errors, status=status.HTTP_400_BAD_REQUEST)
-            # notify_new_submission(request, "j", new_id)
-            return Response(jserializer.data, status=status.HTTP_201_CREATED)
-        return Response(jserializer.errors, status=status.HTTP_400_BAD_REQUEST)
-
-
 # @api_view(["GET", "POST"])
 # @permission_classes(())
 # def new_quest(request):
@@ -751,11 +724,50 @@ def submit_journeys(request):
 
 
 
+# Fields of a user's quest or journey that only staff can change
+STAFF_ONLY_SUBMISSION_FIELDS = ("approved", "for_main")
+STAFF_ONLY_MESSAGE = "Only staff can approve quests and journeys."
+
+
+def _is_true(value):
+    """Whether a request value means true, as DRF's BooleanField would read it (True, "true", "1", ...)."""
+    try:
+        return value in BooleanField.TRUE_VALUES
+    except TypeError:
+        # Unhashable values like lists can't be in the set, so they aren't true
+        return False
+
+
+def approves_new_submission(request):
+    """For creating a quest or journey: whether a non-staff user is trying to create it
+    already approved or published.
+
+    Only a true value counts. App builds, including ones already installed, send for_main=""
+    with every new quest, and a new submission starts unapproved anyway, so an empty or false
+    value is harmless and must not block users from creating quests (they used to get "Only
+    staff can approve" for every quest). Staff approve submissions in the Django admin."""
+    return not request.user.is_staff and any(
+        _is_true(request.data.get(field)) for field in STAFF_ONLY_SUBMISSION_FIELDS
+    )
+
+
+def changes_approval(request):
+    """For editing a quest or journey: whether a non-staff user is sending approved or
+    for_main at all.
+
+    Stricter than approves_new_submission: an existing submission may already be approved,
+    so even a false value would undo staff's approval. The app's edit screens never send
+    these fields."""
+    return not request.user.is_staff and any(field in request.data for field in STAFF_ONLY_SUBMISSION_FIELDS)
+
+
 # Endpoint for user to create a new quest
 class CreateNewQuestView(generics.CreateAPIView):
     serializer_class = SubmittedQuestSerializer
 
     def perform_create(self, serializer):
+        if approves_new_submission(self.request):
+            raise PermissionDenied(STAFF_ONLY_MESSAGE)
         access = int(self.request.data.get("accessibleBy"))
         type_label = "Default"
         type_label = self.request.data.get("type", type_label)
@@ -765,8 +777,9 @@ class CreateNewQuestView(generics.CreateAPIView):
         # This is commented out so that if a quest is made accessible by everyone it doesnt add it to the main db (This can be deleted entirely)
         # if access == AccessibleBy.EVERYONE:
         #     main = True
-        instance: SubmittedQuest = serializer.save(access=access,
-                                                   created_by=self.request.user,for_main=main,type=type_key)
+        user = self.request.user
+        instance: SubmittedQuest = serializer.save(access=access, created_by=user, user_name=user.username,
+                                                   email=user.email, for_main=main, type=type_key)
         if access == AccessibleBy.EVERYONE:
             notify_new_submission(instance, "quest", instance.id)
 
@@ -779,6 +792,8 @@ class CreateNewJourneyView(generics.CreateAPIView):
 
 
     def perform_create(self, serializer):
+        if approves_new_submission(self.request):
+            raise PermissionDenied(STAFF_ONLY_MESSAGE)
         # quests data in request are the quest names separated by commas.
         # Here we get the actual quest objects
         quest_str = self.request.data.get("submitted_quests")
@@ -793,11 +808,16 @@ class CreateNewJourneyView(generics.CreateAPIView):
                                 "given quest name when making journey")
         access = int(self.request.data.get("accessibleBy"))
         if serializer.is_valid():
-            instance: SubmittedJourney = serializer.save(quests=quests,access=access,created_by=self.request.user)
-            # Make SubmittedJourneyQuest object for all quests in the journey
-            for i in range(0,len(quests)):
-                sjq = SubmittedJourneyQuests.objects.create(quest=quests[i],journey=instance,order=i)
-                sjq.save()
+            # Save the journey and its quests together, so a failure partway through
+            # doesn't leave a half-saved journey behind (which showed up as duplicates on retry)
+            with transaction.atomic():
+                user = self.request.user
+                instance: SubmittedJourney = serializer.save(quests=quests, access=access, created_by=user,
+                                                             user_name=user.username, email=user.email)
+                # Make SubmittedJourneyQuest object for all quests in the journey
+                for i in range(0,len(quests)):
+                    sjq = SubmittedJourneyQuests.objects.create(quest=quests[i],journey=instance,order=i)
+                    sjq.save()
             if access == AccessibleBy.EVERYONE:
                 notify_new_submission(instance, "journey", instance.id)
         else:
@@ -806,7 +826,7 @@ class CreateNewJourneyView(generics.CreateAPIView):
 # Notify admin that a new quest/journey was created
 def notify_new_submission(instance, notif_type, id):
     if notif_type == "quest":
-        message = f'User ({instance.user_name} has submitted a new quest with quest id ({id}).\nQuest:\n'
+        message = f'User ({instance.user_name}) has submitted a new quest with quest id ({id}).\nQuest:\n'
         message += str(instance.name) + "\n"
         message += "instructions: "+ str(instance.instructions) + "\n"
         message += "explanation:" + str(instance.explanation) + "\n"
@@ -817,19 +837,43 @@ def notify_new_submission(instance, notif_type, id):
         message += "estimated time: " + str(instance.estimated_time) + " minutes \n"
         subject = "New User Submitted Quest!"
     elif notif_type == "journey":
-        message = f'User ({instance.user_name} has submitted a new journey with journey id ({id}).\nJourney:\n'
+        message = f'User ({instance.user_name}) has submitted a new journey with journey id ({id}).\nJourney:\n'
         message += str(instance.name) + "\n"
         message += "description: " + str(instance.description) + "\n"
         message += "quests: " + "\n"
-        for quest in instance.quests:
+        for quest in instance.quests.all():
             message += quest.name + "\n"
         subject = "New user submitted journey!"
     else:
         message = ("Something went wrong when a user tried to submit a journey/quest for public viewing."
                    "\n\n notif_type sent is" + notif_type)
         subject = "JOURNEY/QUEST SUBMISSION ERROR"
-    send_mail(subject, message, 'bellwoodspw@gmail.com',
-              [receiver_email])
+    # Send it after responding: the submission is already saved, and waiting on a slow mail
+    # server kept users past Heroku's 30-second limit, so they saw an error (#202)
+    threading.Thread(target=send_submission_email, args=(subject, message), daemon=True).start()
+
+
+def send_submission_email(subject, message):
+    """ Email the team about a new submission. Runs in a background thread, so it must not
+    raise: a failed email shouldn't affect the submission, which is already saved. """
+    try:
+        send_mail(subject, message, 'bellwoodspw@gmail.com', [receiver_email])
+    except Exception:
+        logging.getLogger(__name__).exception("Failed to send new submission notification")
+
+
+def check_can_edit_submission(request, submission):
+    """Return a 403 response unless the user owns the quest or journey (or is staff),
+    or None if they can edit it. Only staff can approve."""
+    if request.user.is_staff:
+        return None
+    # made_by also matches quests and journeys made before created_by existed, by the maker's username
+    if not made_by(submission, request.user):
+        return Response({"details": "You can only edit your own quests and journeys."},
+                        status=status.HTTP_403_FORBIDDEN)
+    if changes_approval(request):
+        return Response({"details": STAFF_ONLY_MESSAGE}, status=status.HTTP_403_FORBIDDEN)
+    return None
 
 def made_by(item, user):
     """True if user made this quest or journey. Ones made before created_by was added (migration 0011 left it
@@ -846,15 +890,17 @@ def update_user_quest(request, qid):
         quest = SubmittedQuest.objects.get(pk=qid)
     except SubmittedQuest.DoesNotExist:
         return Response("Quest not found", status=status.HTTP_404_NOT_FOUND)
-    if not made_by(quest, request.user):
-        return Response("You can only edit your own quests", status=status.HTTP_403_FORBIDDEN)
+
+    forbidden = check_can_edit_submission(request, quest)
+    if forbidden:
+        return forbidden
 
     # Originally there was some logic to approve here the quest before making changes. 
     # I think that messed with the whole process so I got rid of it
     
     serializer = SubmittedQuestSerializer(quest, data=request.data, partial=True)
     if serializer.is_valid():
-        serializer.save(approved=quest.approved)  # approving is for admins, so an edit can't change it
+        serializer.save()
         return Response(serializer.data, status=status.HTTP_202_ACCEPTED)
     
     return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
@@ -868,11 +914,11 @@ def update_user_journey(request, jid):
         j = SubmittedJourney.objects.get(pk=jid)
     except SubmittedJourney.DoesNotExist:
         return Response("Journey not found", status=status.HTTP_404_NOT_FOUND)
-    if not made_by(j, request.user):
-        return Response("You can only edit your own journeys", status=status.HTTP_403_FORBIDDEN)
-    
-    og_approved = j.approved
-    
+
+    forbidden = check_can_edit_submission(request, j)
+    if forbidden:
+        return forbidden
+
     # Handle quests update if provided
     quest_str = request.data.get("submitted_quests")
     quests = []
@@ -891,7 +937,7 @@ def update_user_journey(request, jid):
     
     serializer = SubmittedJourneySerializer(j, data=request.data, partial=True)
     if serializer.is_valid():
-        instance = serializer.save(approved=og_approved)  # approving is for admins, so an edit can't change it
+        instance = serializer.save()
         
         # Update quests depending on the user's request (i.e. delete old ones and save new ones)
         if quests:
@@ -900,39 +946,10 @@ def update_user_journey(request, jid):
             for i, quest in enumerate(quests):
                 sjq = SubmittedJourneyQuests.objects.create(quest=quest, journey=instance, order=i)
                 sjq.save()
-        
+
+        # Editing only changes the user's own journey. It never publishes it as a
+        # built-in journey, since that would skip review
         j = SubmittedJourney.objects.get(pk=jid)
-        approved = j.approved
-
-        # publish journey if it is approved
-        if approved and og_approved:
-            quest_pk_lst = []
-
-            # add journey to Journey table
-            new_journey = Journey(
-                name=j.name, description=j.description, media=j.media)
-            new_journey.save()
-
-            # add associated quests to Quest table and create associated JourneyQuest objects
-            for q in j.submitted_quests.all():
-                q.approved = True
-                q.save()
-                new_quest = Quest(name=q.name, description=q.description,
-                                  media=q.media, survey_question=q.survey_question)
-                new_quest.save()
-
-                quest_pk_lst.append(new_quest.pk)
-                new_journey_quest = JourneyQuests(journey_id=new_journey.pk, quest_id=new_quest.pk,
-                                                  order=q.order)
-                new_journey_quest.save()
-
-            # add quests to new_journey and save
-            new_journey.quests.set(quest_pk_lst)
-            new_journey.save()
-
-            serializer = JourneySerializer(
-                new_journey, context={'request': request})
-            return Response(serializer.data, status=status.HTTP_202_ACCEPTED)
         serializer = SubmittedJourneySerializer(j)
         return Response(serializer.data, status=status.HTTP_202_ACCEPTED)
     return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
@@ -958,18 +975,22 @@ def unlock_quest(request):
     except LockedQuest.DoesNotExist:
         return Response({"response": "quest id not valid"}, status=400)
 
-    try:
-        usermeta = UserMeta.objects.select_for_update().get(user=user)
-    except UserMeta.DoesNotExist:
-        return Response({"response": "usermeta doesnt exist for some reason"}, status=400)
+    with transaction.atomic():
+        # Lock the user's row so two requests at once (e.g. a double tap) can't both
+        # pass the checks below and charge twice
+        try:
+            usermeta = UserMeta.objects.select_for_update().get(user=user)
+        except UserMeta.DoesNotExist:
+            return Response({"response": "usermeta doesnt exist for some reason"}, status=400)
 
-    if user.unlocked_quests.filter(pk=quest.pk).exists():
-        return Response({"response": "quest purchased sucessfully"}, status=200)
+        if user.unlocked_quests.filter(pk=quest.pk).exists():
+            return Response({"response": "quest already unlocked"}, status=400)
 
-    if usermeta.coins >= quest.unlock_price:
+        if usermeta.coins < quest.unlock_price:
+            return Response({"response": "not enough coins"}, status=400)
+
         user.unlocked_quests.add(quest)
         usermeta.coins -= quest.unlock_price
         usermeta.save()
-        return Response({"response": "quest purchased sucessfully"}, status=200)
 
-    return Response({"response": "not enough coins"}, status=400)
+    return Response({"response": "quest purchased sucessfully"}, status=200)

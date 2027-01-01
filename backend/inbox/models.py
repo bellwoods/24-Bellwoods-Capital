@@ -4,7 +4,7 @@ from uuid import uuid4
 
 from django.db import models
 from users.models import User
-from journeys.models import Quest, SubmittedQuest, AIGeneratedUserQuest
+from journeys.models import Quest, SubmittedQuest, AIGeneratedUserQuest, Journey, SubmittedJourney
 from django.utils.translation import gettext_lazy as _
 from django.utils import timezone
 
@@ -84,6 +84,8 @@ class Message(models.Model):
         SHARE_QUEST = "SHQ", _("Share Quest")
         SHARE_SUBMITTED_QUEST = "SSQ", _("Share Submitted Quest")
         SHARE_AI_GENERATED_QUEST = "SAQ", _("Share AI Generated Quest")
+        SHARE_JOURNEY = "SHJ", _("Share Journey")
+        SHARE_SUBMITTED_JOURNEY = "SSJ", _("Share Submitted Journey")
 
     m_id = models.UUIDField(primary_key=True, default=uuid4)
     time_sent = models.DateTimeField(auto_now_add=True, null=False)
@@ -108,6 +110,10 @@ class Message(models.Model):
     quest = models.ForeignKey(Quest, verbose_name=_("quest"), on_delete=models.CASCADE, default=None, null=True)
     submitted_quest = models.ForeignKey(SubmittedQuest, verbose_name=_("submitted_quest"), on_delete=models.CASCADE, default=None, null=True)
     ai_generated_user_quest = models.ForeignKey(AIGeneratedUserQuest, verbose_name=_("ai_generated_user_quest"), on_delete=models.CASCADE, default=None, null=True)
+
+    # The journey a "Share Journey" or "Share Submitted Journey" message links to
+    journey = models.ForeignKey(Journey, verbose_name=_("journey"), on_delete=models.CASCADE, default=None, null=True)
+    submitted_journey = models.ForeignKey(SubmittedJourney, verbose_name=_("submitted_journey"), on_delete=models.CASCADE, default=None, null=True)
 
 
 class ChatAccessHistory(models.Model):

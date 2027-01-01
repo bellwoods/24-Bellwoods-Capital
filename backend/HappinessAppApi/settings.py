@@ -12,6 +12,7 @@ https://docs.djangoproject.com/en/3.0/ref/settings/
 
 import os
 import dj_database_url
+from django.core.exceptions import ImproperlyConfigured
 
 # Build paths inside the project like this: os.path.join(BASE_DIR, ...)
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -20,16 +21,42 @@ REPOSITORY_ROOT = os.path.dirname(BASE_DIR)
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/3.0/howto/deployment/checklist/
 
-# SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = os.environ.get('DJANGO_SECRET_KEY')
-
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = os.environ.get('DEBUG_DJANGO') == 'TRUE'
+
+# Secrets the backend can't run without outside of debug mode. See the
+# "Secrets" section of DEVELOPER.md for where each one is set.
+REQUIRED_SECRETS = [
+    'DJANGO_SECRET_KEY',
+    'OPENAI_API_KEY',
+    'CLOUDINARY_API_KEY',
+    'CLOUDINARY_API_SECRET',
+    'EMAIL_HOST_PASSWORD',
+]
+
+if not DEBUG:
+    missing_secrets = [name for name in REQUIRED_SECRETS if not os.environ.get(name)]
+    if missing_secrets:
+        raise ImproperlyConfigured(
+            "Missing required environment variables: "
+            + ", ".join(missing_secrets)
+            + ". Set them in backend/.env for local development or in the Heroku "
+              "config vars for deployment, or set DEBUG_DJANGO=TRUE for local "
+              "development."
+        )
+
+# SECURITY WARNING: keep the secret key used in production secret!
+SECRET_KEY = os.environ.get('DJANGO_SECRET_KEY')
 
 if DEBUG:
     ALLOWED_HOSTS = ['*']
 else:
     ALLOWED_HOSTS = ['.herokuapp.com']
+
+# Heroku's router ends HTTPS and forwards plain HTTP with this header set, so trust it to
+# know the original request was HTTPS (links Django builds, like password resets, then use
+# https://). Heroku overwrites the header, so clients can't fake it there.
+SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
 
 # The App Store build (1.4) calls four buddy endpoints signed out (see signed_in_or_app_store_body in
 # users/views.py). On unless this is set to FALSE; turn it off on Heroku once 1.4 is replaced, or if
@@ -53,6 +80,7 @@ INSTALLED_APPS = [
     'cloudinary',
     'rest_framework',
     'rest_framework.authtoken',
+    'drf_spectacular',
     'taggit',
     'journeys',
     'users',
@@ -99,14 +127,16 @@ WSGI_APPLICATION = 'HappinessAppApi.wsgi.application'
 # Database
 # https://docs.djangoproject.com/en/3.0/ref/settings/#databases
 
+# The defaults match the local Docker setup in compose.yaml and are only meant
+# for local development. On Heroku, DATABASE_URL overrides all of these below.
 DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.postgresql_psycopg2',
-        'NAME': 'happiness_db',
-        'USER': 'bellwoods',
+        'NAME': os.environ.get('DATABASE_NAME', 'happiness_db'),
+        'USER': os.environ.get('DATABASE_USER', 'bellwoods'),
         'PASSWORD': os.environ.get('DATABASE_PASSWORD'),
-        'HOST': 'host.docker.internal',
-        'PORT': '5432',
+        'HOST': os.environ.get('DATABASE_HOST', 'host.docker.internal'),
+        'PORT': os.environ.get('DATABASE_PORT', '5432'),
     }
 }
 
@@ -120,11 +150,40 @@ DATABASES['default'].update(db_from_env)
 
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': [
-        'rest_framework.authentication.TokenAuthentication',
+        # Tokens expire after 30 days without use
+        'users.authentication.ExpiringTokenAuthentication',
     ],
     'DEFAULT_PERMISSION_CLASSES': [
         'rest_framework.permissions.IsAuthenticated',
-    ]
+    ],
+    # OpenAPI schema for the API docs at /api/docs/ (Swagger UI) and /api/redoc/
+    'DEFAULT_SCHEMA_CLASS': 'HappinessAppApi.schema.ThriveAutoSchema',
+}
+
+# API docs (drf-spectacular). The schema is generated from the URL routes, views and
+# serializers, so it stays in sync with the code.
+SPECTACULAR_SETTINGS = {
+    'TITLE': 'Thrive API',
+    'DESCRIPTION': (
+        'REST API for the Thrive mobile app. Most endpoints need a login token: '
+        'call `POST /api/auth/login/` with a `username` and `password`, then send the '
+        'header `Authorization: Token <your token>`. In Swagger UI, click Authorize and '
+        'enter `Token <your token>`.'
+    ),
+    'VERSION': '1.0.0',
+    # The schema file itself isn't listed as an endpoint in the docs
+    'SERVE_INCLUDE_SCHEMA': False,
+    # The docs only describe the API; every endpoint still checks its own permissions
+    'SERVE_PERMISSIONS': ['rest_framework.permissions.AllowAny'],
+    'SWAGGER_UI_SETTINGS': {
+        'persistAuthorization': True,
+    },
+    # The docs pages load Swagger UI and ReDoc from a CDN. drf-spectacular defaults to
+    # "@latest", and newer ReDoc releases no longer load as a plain script (blank page),
+    # so pin versions that are known to work.
+    'SWAGGER_UI_DIST': 'https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.17.14',
+    'SWAGGER_UI_FAVICON_HREF': 'https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.17.14/favicon-32x32.png',
+    'REDOC_DIST': 'https://cdn.jsdelivr.net/npm/redoc@2.1.5',
 }
 
 AUTH_PASSWORD_VALIDATORS = [
@@ -170,6 +229,21 @@ MEDIA_ROOT = os.path.join(BASE_DIR, "media")
 
 AUTH_USER_MODEL = 'users.User'
 
+# Limits count paid attempts, including upstream failures. Quotas reset at midnight UTC.
+AI_USAGE_LIMITS = {
+    'chatbot': {'burst': 10, 'window_seconds': 60, 'daily': 100},
+    'quests': {'burst': 2, 'window_seconds': 60, 'daily': 5},
+}
+AI_CHAT_MESSAGE_CHARACTERS = 2000
+AI_CHAT_CONTEXT_MESSAGES = 24
+AI_CHAT_CONTEXT_BYTES = 16000
+AI_CHAT_OUTPUT_TOKENS = 512
+AI_QUEST_REFERENCE_BYTES = 512
+AI_QUEST_OUTPUT_TOKENS = 2500
+
+# Keeps tests from reaching Cloudinary, Expo push or OpenAI
+TEST_RUNNER = 'HappinessAppApi.test_runner.SafeTestRunner'
+
 # SMPT server setup
 EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
 EMAIL_HOST = 'smtp.gmail.com'
@@ -177,7 +251,12 @@ EMAIL_PORT = 587
 EMAIL_USE_TLS = True
 EMAIL_USE_SSL = False
 EMAIL_HOST_USER = 'bellwoodspw@gmail.com'
-EMAIL_HOST_PASSWORD = str(os.environ.get('EMAIL_HOST_PASSWORD')).replace('-', ' ')
+# Give up on an unresponsive mail server instead of holding the request until Heroku's
+# 30-second limit (#202)
+EMAIL_TIMEOUT = 10
+# Gmail app passwords contain spaces, so the config var stores them with dashes.
+# An unset password stays empty instead of becoming the string "None".
+EMAIL_HOST_PASSWORD = os.environ.get('EMAIL_HOST_PASSWORD', '').replace('-', ' ')
 
 # Tagging system setup
 
