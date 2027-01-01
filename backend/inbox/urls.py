@@ -53,7 +53,6 @@ from . import views
 
 urlpatterns = [
     path('chats', views.get_chats, name='api-get-user-chats'),
-    path('<uuid:chat_id>', views.get_most_recent_message_time, name='api-get-most-recent-message-time'),
     path('leave/<uuid:chat_id>', views.leave_chat, name='api-leave-chat'),
     path('add-member/<uuid:chat_id>', views.add_member, name='api-add-member'),
     path('create-chat/', views.create_chat, name='api-create-chat'),

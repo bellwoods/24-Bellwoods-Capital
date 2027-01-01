@@ -1,5 +1,6 @@
 from django.contrib.contenttypes.models import ContentType
-from django.db.models import Q
+from django.db import transaction
+from django.db.models import F, Q
 from django.urls import reverse
 from django.shortcuts import redirect
 import math
@@ -12,7 +13,7 @@ from rest_framework.generics import get_object_or_404
 from questdata.models import *
 from .models import *
 from journeys.models import *
-from journeys.serializers import JourneySerializer, QuestSerializer
+from journeys.serializers import JourneySerializer, QuestSerializer, SubmittedJourneySerializer
 from .serializers import CompletedProgressSerializer
 from users.urls import *
 
@@ -24,11 +25,24 @@ from django.test import RequestFactory
 from django.http import JsonResponse
 from django.utils import timezone as dj_timezone
 
-from pytz import timezone as pytz_timezone
+from pytz import timezone as pytz_timezone, UnknownTimeZoneError
 
 from journeys.views import *
 
 factory = RequestFactory()
+
+
+def record_completion_log(log_model, **lookup):
+    """ Mark today as the last time the user completed this quest or journey, creating the
+    log row the first time. last_log is auto_now, so saving the row sets it to today.
+    filter().first() rather than get(): users who already have duplicate rows (#124)
+    shouldn't get an error, and nothing new is added for them.
+    """
+    log = log_model.objects.filter(**lookup).first()
+    if log is None:
+        log_model.objects.create(**lookup)
+    else:
+        log.save(update_fields=["last_log"])
 
 # Create your views here.
 
@@ -53,6 +67,10 @@ RECOMMENDATION_ALGORITHM_BUILTIN_MULTIPLIER = 2
 # Controls the rate of exponential decay for the recommendation algorithm
 RECOMMENDATION_ALGORITHM_DECAY_RATE = 0.6
 
+STREAK_MILESTONE_DAYS = 7
+STREAK_MILESTONE_XP_REWARD = 5
+STREAK_MILESTONE_COIN_REWARD = 250
+
 @api_view(['GET'])
 def progress(request, jid):
     user = request.user
@@ -68,10 +86,10 @@ def progress(request, jid):
         qset = Progress.objects.filter(user=user, quest=quest, journey=journey)
         if qset:
             for cquest in qset:
-                if cquest.progress == 1:
+                if cquest.progress == QUEST_COMPLETE:
                     completed_quests.append(
                         QuestSerializer(instance=cquest.quest, context={'request': request}).data)
-                elif cquest.progress == 0:
+                elif cquest.progress == QUEST_SKIPPED:
                     skipped_quests.append(
                         QuestSerializer(instance=cquest.quest, context={'request': request}).data)
 
@@ -82,16 +100,33 @@ def progress(request, jid):
 Helper function to update streaks for a user
 Used for both submitted and non-submitted quests
 '''
-def update_streaks(user):
+def get_streak_timezone(request):
+    """Use the device's IANA timezone, falling back for older clients."""
+    name = request.headers.get('X-Timezone')
+    if name:
+        try:
+            return pytz_timezone(name)
+        except UnknownTimeZoneError:
+            pass
+    return dj_timezone.get_default_timezone()
+
+
+def update_streaks(user, user_timezone=None):
+    """Update a user's streak and return a newly reached weekly milestone.
+
+    Returning ``None`` when the streak does not advance keeps same-day quest
+    completions from granting a milestone reward more than once.
+    """
     try:
         # Update this user's streak entry
-        streak_res = Streaks.objects.filter(user=user)
+        streak_res = Streaks.objects.filter(user=user).select_for_update()
 
         # Get the user's timezone
-        user_timezone = pytz_timezone('America/Toronto')  # Replace this with the actual user's timezone when infrastructure is ready
+        user_timezone = user_timezone or dj_timezone.get_default_timezone()
 
         # Get the current date in the user's timezone
-        today = dj_timezone.now().astimezone(user_timezone).date()
+        now = dj_timezone.now()
+        today = now.astimezone(user_timezone).date()
 
         if streak_res.exists():
             streak_res = streak_res[0]
@@ -101,7 +136,7 @@ def update_streaks(user):
 
             if last_logged.astimezone(user_timezone).date() != today and last_logged.astimezone(user_timezone).date() == (today - timedelta(days=1)):
                 streak_res.streak = current_streak + 1
-                streak_res.last_logged = dj_timezone.now() # Continue saving the date in the default (UTC) timezone by convention
+                streak_res.last_logged = now # Continue saving the date in the default (UTC) timezone by convention
                 # Streaks(user=user, streak=(current_streak + 1), last_logged=date.today).save()
 
                 # Update the longest streak if the current streak is longer
@@ -110,32 +145,33 @@ def update_streaks(user):
 
                 streak_res.save()
 
+                if streak_res.streak % STREAK_MILESTONE_DAYS == 0:
+                    return streak_res.streak
+
             elif last_logged.astimezone(user_timezone).date() != today:
 
                 streak_res.streak = 1
-                streak_res.last_logged = dj_timezone.now() # Continue saving the date in the default (UTC) timezone by convention
+                streak_res.last_logged = now # Continue saving the date in the default (UTC) timezone by convention
 
                 streak_res.save()
 
         else:
             print("No streaks found")
-            Streaks(user=user, streak=1, last_logged=dj_timezone.now().date(), longest_streak=1).save()
+            Streaks(user=user, streak=1, last_logged=now, longest_streak=1).save()
+
+        return None
 
     except Exception as e:
         print("Updating Streak Failed.")
         raise e
 
 
-def update_xp(user, quest):
-    '''
-    Helper function to update a user's level and experience.
-    '''
+def add_xp(user, xp_gain):
+    """Add an XP amount, applying level-ups and monthly XP tracking."""
     try:
         user_metadata = UserMeta.objects.get(user=user)
     except UserMeta.DoesNotExist:
         return
-
-    xp_gain = max(1, quest.difficulty) if quest.difficulty is not None else 1
 
     accumulated_xp = user_metadata.xp_carryover + xp_gain
     user_metadata.monthly_xp += xp_gain
@@ -151,6 +187,24 @@ def update_xp(user, quest):
     user_metadata.xp_carryover = accumulated_xp
 
     user_metadata.save()
+
+
+def update_xp(user, quest):
+    xp_gain = max(1, quest.difficulty) if quest.difficulty is not None else 1
+    add_xp(user, xp_gain)
+
+
+def update_streak_and_reward(user, user_timezone=None):
+    """Advance the streak and grant a reward for a newly reached milestone."""
+    milestone = update_streaks(user, user_timezone)
+    if milestone is None:
+        return None
+
+    add_xp(user, STREAK_MILESTONE_XP_REWARD)
+    UserMeta.objects.filter(user=user).update(
+        coins=F("coins") + STREAK_MILESTONE_COIN_REWARD
+    )
+    return milestone
 
 
 def update_relevancy_score(user, type, builtin, type_completion_count, quest_completion_count):
@@ -230,7 +284,10 @@ def trigger_quest_completion_action(user, quest, type, builtin):
     update_relevancy_score(user, type, builtin, type_completion_count, quest_completion_count)
 
 
+# The completion endpoints make several related writes (feedback, streak, XP, logs, history),
+# so each runs in one transaction: if any write fails, they are all rolled back.
 @api_view(['POST'])
+@transaction.atomic
 def complete_quest(request, qid):
     user = request.user
     quest = Quest.objects.get(id=qid)
@@ -302,8 +359,9 @@ def complete_quest(request, qid):
             if qset:
                 for q in qset:
 
-                    if q.progress == 0:
-                        q.progress = 1
+                    # Skipped quests can still be completed later
+                    if q.progress != QUEST_COMPLETE:
+                        q.progress = QUEST_COMPLETE
                         q.save()
                         break
 
@@ -320,8 +378,9 @@ def complete_quest(request, qid):
             if qset:
                 for q in qset:
 
-                    if q.progress == 0:
-                        q.progress = 1
+                    # Skipped quests can still be completed later
+                    if q.progress != QUEST_COMPLETE:
+                        q.progress = QUEST_COMPLETE
                         q.save()
                         break
 
@@ -391,15 +450,10 @@ def complete_quest(request, qid):
                           quest_rating=quest_rating,
                           survey_answer=survey_answer, journey=journey, numeric_field=numeric_field).save()
 
-    update_streaks(user)
+    update_streak_and_reward(user, get_streak_timezone(request))
     update_xp(user, quest)
 
-    try:
-        q_log = QuestLog.objects.get(user=user, quest=quest)
-        q_log.last_log = datetime.date.today()
-        q_log.save()
-    except:
-        QuestLog(user=user, quest=quest).save()
+    record_completion_log(QuestLog, user=user, quest=quest)
 
     user_meta = get_object_or_404(UserMeta, user=request.user)
     user_meta.num_quests_completed += 1
@@ -429,6 +483,7 @@ def is_journey_complete(journey, user):
     return True
 
 @api_view(['POST'])
+@transaction.atomic
 def complete_submitted_quest(request, qid):
     user = request.user
     quest = SubmittedQuest.objects.get(id=qid)
@@ -445,15 +500,10 @@ def complete_submitted_quest(request, qid):
                            survey_answer=survey_answer,
                            numeric_field=numeric_field).save()
 
-    update_streaks(user)
+    update_streak_and_reward(user, get_streak_timezone(request))
     update_xp(user, quest)
 
-    try:
-        q_log = SubmittedQuestLog.objects.get(user=user, quest=quest)
-        q_log.last_log = datetime.date.today()
-        q_log.save()
-    except:
-        SubmittedQuestLog(user=user, quest=quest).save()
+    record_completion_log(SubmittedQuestLog, user=user, quest=quest)
 
     user_meta = get_object_or_404(UserMeta, user=request.user)
     user_meta.num_quests_completed += 1
@@ -465,6 +515,7 @@ def complete_submitted_quest(request, qid):
     return Response({"Success": "Success"})
 
 @api_view(['POST'])
+@transaction.atomic
 def complete_ai_generated_user_quest(request, qid):
     user = request.user
     quest = AIGeneratedUserQuest.objects.get(id=qid)
@@ -481,21 +532,43 @@ def complete_ai_generated_user_quest(request, qid):
                                  survey_answer=survey_answer,
                                  numeric_field=numeric_field).save()
 
-    update_streaks(user)
+    update_streak_and_reward(user, get_streak_timezone(request))
     update_xp(user, quest)
 
-    try:
-        q_log = AIGeneratedUserQuestLog.objects.get(user=user, quest=quest)
-        q_log.last_log = datetime.date.today()
-        q_log.save()
-    except:
-        AIGeneratedUserQuestLog(user=user, quest=quest).save()
+    record_completion_log(AIGeneratedUserQuestLog, user=user, quest=quest)
 
     user_meta = get_object_or_404(UserMeta, user=request.user)
     user_meta.num_quests_completed += 1
     user_meta.save()
 
-    complete_history(quest, user)
+    # No complete_history here: HistoricalQuest only accepts Quests and SubmittedQuests, so saving
+    # one for an AI-generated quest raises and would roll back the whole completion.
+
+    return Response({"Success": "Success"})
+
+@api_view(['POST'])
+@transaction.atomic
+def complete_locked_quest(request, qid):
+    """Completes a quest bought from the shop (a LockedQuest).
+
+    Shop quests are their own model, so their ids don't match Quest ids and they
+    can't go through complete_quest. Only a user who has bought the quest can
+    complete it. Completing it updates the streak, XP and number of quests
+    completed. Shop quests have no feedback, log or history tables, so the
+    feedback fields in the request aren't stored.
+    """
+    user = request.user
+    quest = get_object_or_404(LockedQuest, id=qid)
+
+    if not user.unlocked_quests.filter(pk=quest.pk).exists():
+        return Response({"details": "Buy this quest in the shop before completing it."}, status=403)
+
+    update_streak_and_reward(user, get_streak_timezone(request))
+    update_xp(user, quest)
+
+    user_meta = get_object_or_404(UserMeta, user=user)
+    user_meta.num_quests_completed += 1
+    user_meta.save()
 
     return Response({"Success": "Success"})
 
@@ -545,19 +618,36 @@ def complete_update_hist_j(journeys, jtype, user):
                 obj.unlocked=True
                 obj.save()
 
-@api_view(['GET'])
+@api_view(['POST'])
+@transaction.atomic
 def skip_quest(request, qid):
+    """Passes on a quest in one of the user's active journeys.
+
+    The body must have the jid of the journey the quest is in. A skipped quest
+    counts as done when checking whether the journey is finished, but the user
+    earns nothing for it: no XP, coins, streak, feedback, logs or history.
+    The user can still complete a skipped quest later.
+
+    Built-in and user-made journeys can share an id, so the quest's progress
+    row in a built-in journey is used first, then one in a user-made journey,
+    the same order as check_complete_journey.
+    """
     user = request.user
-    quest = Quest.objects.get(id=qid)
-    qset = Progress.objects.filter(quest=quest, user=user)
+    quest = get_object_or_404(Quest, id=qid)
+    try:
+        jid = int(request.data["jid"])
+    except (KeyError, TypeError, ValueError):
+        return Response({"details": "Give the jid of the journey this quest is in."}, status=400)
 
-    if qset:
-        prog = qset.first()
-        prog.progress = 0
-        prog.save()
-    else:
-        Progress(quest=quest, user=user, progress=0).save()
+    rows = Progress.objects.filter(user=user, quest=quest, journey_id=jid)
+    if not rows.exists():
+        rows = SubmittedProgress.objects.filter(user=user, quest=quest, journey_id=jid)
+    if not rows.exists():
+        return Response({"details": "This quest isn't in one of your journeys."}, status=404)
+    if rows.filter(progress=QUEST_COMPLETE).exists():
+        return Response({"details": "This quest is already completed."}, status=400)
 
+    rows.update(progress=QUEST_SKIPPED)
     return Response({"Success": "Success"})
 
 @api_view(['GET'])
@@ -578,7 +668,7 @@ def check_complete_submitted_journey(request, user, journey):
         journey_quests = SubmittedProgress.objects.filter(user=user, journey=journey)
 
         for quest in journey_quests:
-            if quest.progress != 1:
+            if quest.progress not in QUEST_DONE:
                 complete = False
                 break
 
@@ -625,7 +715,7 @@ def check_complete_builtinjourney(request, user, journey):
         for quest in q:
             print("Going through quests, curr one is " + str(quest.name))
             qset = journey_quests.filter(quest=quest)
-            if not qset.exists() or qset.first().progress != 1:
+            if not qset.exists() or qset.first().progress not in QUEST_DONE:
                 complete = False
                 break
             else:
@@ -654,12 +744,7 @@ def check_complete_builtinjourney(request, user, journey):
         new_request.user = user
 
         journey = Journey.objects.get(id=journey.pk)
-        try:
-            j_log = JourneyLog.objects.filter(journey=journey, user=user).first()
-            j_log.last_log = datetime.date.today()
-            j_log.save()
-        except:
-            JourneyLog(journey=journey, user=user).save()
+        record_completion_log(JourneyLog, journey=journey, user=user)
 
         # Call the active journeys function to drop the journey
         user.active_journeys.remove(Journey.objects.get(id=journey.pk))
@@ -699,7 +784,7 @@ def incomplete_journey(request):
                 incomplete = True
                 break
             progress_obj = qset.first()
-            if progress_obj.progress != 1:
+            if progress_obj.progress not in QUEST_DONE:
                 incomplete = True
                 break
         if incomplete:
@@ -731,6 +816,17 @@ def incomplete_journey(request):
                 break
         if progress:
             incomplete_journey.append(data)
+
+    # User-made journeys keep their progress in SubmittedProgress, so the loop above never finds them.
+    for j in user.active_subjourneys.all():
+        progress = SubmittedProgress.objects.filter(user=user, journey=j)
+        if progress.exists() and all(p.progress in QUEST_DONE for p in progress):
+            continue
+        quests = [jq.quest for jq in SubmittedJourneyQuests.objects.filter(journey=j).order_by("order")]
+        data = SubmittedJourneySerializer(instance=j, context={'request': request}).data
+        data['quests'] = QuestSerializer(quests, many=True, context={'request': request}).data
+        data['is_user_journey'] = True
+        incomplete_journey.append(data)
 
     return Response(incomplete_journey)
 
@@ -772,10 +868,7 @@ def get_streaks(request):
         streak_res = Streaks.objects.get(user=user)
         response_data['Success'] = True
 
-        # Currently hardcoding the timezone to Toronto to correctly calculate the streak
-        # TODO - Ask user for/or fetch their timezone, store it in the database and use it
-        # here instead of 'America/Toronto', preferably something like user.timezone, to calculate the streak
-        user_timezone = pytz_timezone('America/Toronto')
+        user_timezone = get_streak_timezone(request)
 
         today = dj_timezone.now().astimezone(user_timezone).date()
 
@@ -791,25 +884,6 @@ def get_streaks(request):
     except Exception as e:
         print("Get streaks failed.")
         print(e)
-
-    return Response(response_data)
-
-
-@api_view(["POST"])
-@permission_classes(())
-def add_quest(request, qid, jid):
-    response_data = {}
-    try:
-        j = Journey.objects.get(pk=jid)
-        q = Quest.objects.get(pk=qid)
-        user = request.user
-        new_progress = Progress(user=user, journey=j, quest=q, progress=0)
-        new_progress.save()
-        response_data['Success'] = True
-    except j.DoesNotExist as e:
-        response_data['Success'] = False
-    except q.DoesNotExist as e:
-        response_data['Success'] = False
 
     return Response(response_data)
 
@@ -856,11 +930,10 @@ def get_builtin_journey_progress(request, user, journey):
         for quest in journey_quests:
             quest_data = QuestSerializer(instance=quest.quest, context={
                 'request': request}).data
-            if quest.progress == 1:
-                quest_data["completed"] = True
-            else:
+            quest_data["completed"] = quest.progress == QUEST_COMPLETE
+            quest_data["skipped"] = quest.progress == QUEST_SKIPPED
+            if quest.progress not in QUEST_DONE:
                 response_data["is_complete"] = False
-                quest_data["completed"] = False
             quest_data["is_playlist"] = quest.quest.id in playlist_quest_ids
             response_data["data"].append(quest_data)
         response_data["Success"] = True
@@ -896,11 +969,10 @@ def get_submitted_journey_progress(request, user, journey):
         for quest in journey_quests:
             quest_data = QuestSerializer(instance=quest.quest, context={
                 'request': request}).data
-            if quest.progress == 1:
-                quest_data["completed"] = True
-            else:
+            quest_data["completed"] = quest.progress == QUEST_COMPLETE
+            quest_data["skipped"] = quest.progress == QUEST_SKIPPED
+            if quest.progress not in QUEST_DONE:
                 response_data["is_complete"] = False
-                quest_data["completed"] = False
             quest_data["is_playlist"] = quest.quest.id in playlist_quest_ids
             response_data["data"].append(quest_data)
         response_data["Success"] = True
@@ -917,11 +989,9 @@ def start_submitted_journey(user,jid):
     if SubmittedProgress.objects.filter(journey=jid, user=user):
         return
 
-    jqs = SubmittedJourneyQuests.objects.filter(journey=jid)
-
-    order_journeyquests = [-1 for _ in range(jqs.count())]
-    for jq in jqs:
-        order_journeyquests[jq.order - 1] = jq.quest_id
+    # Quest order can start at 0 or 1 depending on how the journey was made
+    order_journeyquests = list(SubmittedJourneyQuests.objects.filter(journey=jid)
+                               .order_by("order").values_list("quest_id", flat=True))
 
     journey = SubmittedJourney.objects.get(id=jid)
 
@@ -945,13 +1015,9 @@ def start_journey(user, jid):
     if Progress.objects.filter(journey=jid, user=user):
         return
 
-    jqs = JourneyQuests.objects.filter(journey=jid)
-
-    order_journeyquests = [-1 for _ in range(jqs.count())]
-    print("Number of journey quests are " + str(jqs.count()))
-    for jq in jqs:
-        print("On quest" + str(jq.quest.name))
-        order_journeyquests[jq.order - 1] = jq.quest_id
+    # Quest order can start at 0 or 1 depending on how the journey was made
+    order_journeyquests = list(JourneyQuests.objects.filter(journey=jid)
+                               .order_by("order").values_list("quest_id", flat=True))
 
     journey = Journey.objects.get(id=jid)
 

@@ -111,4 +111,4 @@ class UserQuestTypesRelevancyScore(models.Model):
     """
     user = models.ForeignKey(User, on_delete=models.CASCADE)
     type = models.CharField(max_length=2, choices=QuestType.choices, default=QuestType.BUILTIN)
-    relevancy_score = models.IntegerField(validators=[MinValueValidator(1),], default=1)
+    relevancy_score = models.FloatField(validators=[MinValueValidator(1),], default=1)

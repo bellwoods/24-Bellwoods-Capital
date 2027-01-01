@@ -4,7 +4,7 @@ import random
 from collections import OrderedDict
 
 from django.http import HttpResponse
-from django.shortcuts import render
+from django.shortcuts import render, get_object_or_404
 
 from django.db import connection
 
@@ -20,6 +20,8 @@ from questdata.models import QuestFeedback, SubmittedQuestFeedback, UserQuestTyp
 from questdata.serializers import FeedbackSerializer, SubmittedFeedbackSerializer, AIGeneratedUserQuestFeedbackSerializer
 from journeys.serializers import QuestSerializer, SubmittedQuestSerializer
 from users.models import User
+
+MAX_RECOMMENDATION_LIMIT = 10
 
 def create_type_probabilities(user):
     """
@@ -170,6 +172,11 @@ def pick_many_quests(user, limit):
 
 @api_view(['GET'])
 def get_recommendations_for_user(request, limit):
+    if limit > MAX_RECOMMENDATION_LIMIT:
+        return Response(
+            {"error": f"limit must not exceed {MAX_RECOMMENDATION_LIMIT}."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
     recommendations = pick_many_quests(request.user, limit)
     serialized = []
     for quest in recommendations:
@@ -185,60 +192,48 @@ def get_recommendations_for_user(request, limit):
 @api_view(['GET'])
 def get_quest_data(request, qid):
     user = request.user
-    quest = Quest.objects.get(id=qid)
-    data = QuestFeedback.objects.get(quest=quest, user=user)
+    quest = get_object_or_404(Quest, id=qid)
+    data = QuestFeedback.objects.filter(quest=quest, user=user).first()
     if data:
         serializer = FeedbackSerializer(instance=data)
         return Response(serializer.data)
 
-    return Response({"error": "no record found 1"})
+    return Response({"error": "No feedback is available for this quest yet. Complete this quest and submit feedback, then check again."}, status=404)
+
+def _history_entry(feedback, serializer_class, quest_type, journey):
+    entry = serializer_class(instance=feedback).data
+    entry["quest_id"] = feedback.quest.id
+    entry["quest_type"] = quest_type
+    # The journey the quest was completed in, or None if it was done on its own
+    entry["journey"] = journey.name if journey else None
+    entry["quest_name"] = feedback.quest.name
+    entry["quest_numeric_description"] = feedback.quest.numeric_description
+    entry["quest_numeric_unit"] = feedback.quest.numeric_unit
+    return entry
 
 @api_view(['GET'])
 def get_history(request):
-    print("get history")
     user = request.user
-    data = QuestFeedback.objects.filter(user=user)
     serialized = []
-    for q in data:
-        serialized_q = FeedbackSerializer(instance=q).data
-        if q.journey:
-            serialized_q["journey"] = q.journey.name
-        else:
-            serialized_q["journey"] = "FeaturedQuests/FavouriteQuests"
-        serialized_q["quest_name"] = q.quest.name
-        serialized_q["quest_numeric_description"] = q.quest.numeric_description
-        serialized_q["quest_numeric_unit"] = q.quest.numeric_unit
-        serialized.append(serialized_q)
-        #return Response(serialized)
-    data = SubmittedQuestFeedback.objects.filter(user=user)
-    print(len(data), " len data")
-    for q in data:
-        serialized_q = SubmittedFeedbackSerializer(instance=q).data
-        serialized_q["journey"] = "Your Quests/FavouriteQuests"
-        serialized_q["quest_name"] = q.quest.name
-        serialized_q["quest_numeric_description"] = q.quest.numeric_description
-        serialized_q["quest_numeric_unit"] = q.quest.numeric_unit
-        serialized.append(serialized_q)
-    print(len(serialized), " serialized")
-    data = AIGeneratedUserQuestFeedback.objects.filter(user=user)
-    print(len(data), " len data")
-    for q in data:
-        serialized_q = AIGeneratedUserQuestFeedbackSerializer(instance=q).data
-        serialized_q["journey"] = "AI Generated Quests"
-        serialized_q["quest_name"] = q.quest.name
-        serialized_q["quest_numeric_description"] = q.quest.numeric_description
-        serialized_q["quest_numeric_unit"] = q.quest.numeric_unit
-        serialized.append(serialized_q)
+    for q in QuestFeedback.objects.filter(user=user):
+        serialized.append(_history_entry(q, FeedbackSerializer, "featured", q.journey))
+    for q in SubmittedQuestFeedback.objects.filter(user=user):
+        serialized.append(_history_entry(q, SubmittedFeedbackSerializer, "custom", None))
+    for q in AIGeneratedUserQuestFeedback.objects.filter(user=user):
+        serialized.append(_history_entry(q, AIGeneratedUserQuestFeedbackSerializer, "ai_generated", None))
     if len(serialized) != 0:
         return Response(serialized)
     
     
-    return Response({"error": "hihihi"})
+    return Response({"error": "No quest history is available yet. Complete a quest, then check your history again."})
 
 '''
 Functions to get certain statistics 
 '''
 class Statistics:
+    MAX_QUEST_COUNT = 5
+    MAX_LOOKBACK_DAYS = 30
+
     '''
     Helper function for similar operations: 
         most_frequent_quests and most_frequent_quests_within
@@ -278,7 +273,7 @@ class Statistics:
                 quest = SubmittedQuest.objects.get(id=q.id)
 
             if (not quest):
-                return Response({"error": "no record found 2"}, status=status.HTTP_404_NOT_FOUND)
+                return Response({"error": "This quest record is no longer available. Refresh your quest history and choose another quest."}, status=status.HTTP_404_NOT_FOUND)
 
             # Serialization (Manual since Quest model doesn't have count, and we
             # don't want to create another model for this)
@@ -298,6 +293,11 @@ class Statistics:
     @api_view(['GET'])
     @permission_classes([IsAuthenticated])
     def get_most_frequent_quests(request, count):
+        if count > Statistics.MAX_QUEST_COUNT:
+            return Response(
+                {"error": f"count must not exceed {Statistics.MAX_QUEST_COUNT}."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         print(request.user.id)
         return Statistics.frequent_quests(request, count)
 
@@ -307,6 +307,16 @@ class Statistics:
     @api_view(['GET'])
     @permission_classes([IsAuthenticated])
     def get_most_frequent_quests_within(request, count, days):
+        if count > Statistics.MAX_QUEST_COUNT:
+            return Response(
+                {"error": f"count must not exceed {Statistics.MAX_QUEST_COUNT}."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if days > Statistics.MAX_LOOKBACK_DAYS:
+            return Response(
+                {"error": f"days must not exceed {Statistics.MAX_LOOKBACK_DAYS}."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         data = []
         for q in Quest.objects.raw(
                 """
@@ -337,7 +347,7 @@ class Statistics:
                 quest = SubmittedQuest.objects.get(id=q.id)
 
             if (not quest):
-                return Response({"error": "no record found 3"}, status=status.HTTP_404_NOT_FOUND)
+                return Response({"error": "This quest record is no longer available. Refresh your quest history and choose another quest."}, status=status.HTTP_404_NOT_FOUND)
 
             # Serialization (Manual since Quest model doesn't have count, and we
             # don't want to create another model for this)

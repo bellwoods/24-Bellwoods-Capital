@@ -218,6 +218,8 @@ class SubmittedJourney(AbstractJourney):
 
     quests = models.ManyToManyField(
         Quest, related_name="submittedjourney_quests")
+    # Staff can still set this, but nothing acts on it any more: approving a journey
+    # no longer publishes it (#127), and there is no other way to publish one yet
     approved = models.BooleanField(default=False)
     email = models.CharField(max_length=100)
     for_main = models.BooleanField(default=False)
@@ -292,15 +294,26 @@ class SubmittedQuestTypePreference(models.model):
 
 
 class QuestFilteringForm(forms.Form):
-    min_estimated_time = forms.IntegerField(required=False)
-    max_estimated_time = forms.IntegerField(required=False)
-    min_difficulty = forms.IntegerField(required=False)
-    max_difficulty = forms.IntegerField(required=False)
-    name_contains = forms.CharField(required=False)
-    desc_contains = forms.CharField(required=False)
+    min_estimated_time = forms.IntegerField(required=False, min_value=0)
+    max_estimated_time = forms.IntegerField(required=False, min_value=0)
+    min_difficulty = forms.IntegerField(required=False, min_value=1, max_value=10)
+    max_difficulty = forms.IntegerField(required=False, min_value=1, max_value=10)
+    name_contains = forms.CharField(required=False, max_length=100)
+    desc_contains = forms.CharField(required=False, max_length=100)
     quest_types = forms.MultipleChoiceField(choices=QuestType.choices, required=False)
+
+    def clean(self):
+        cleaned_data = super().clean()
+        for minimum_field, maximum_field in (
+            ("min_estimated_time", "max_estimated_time"),
+            ("min_difficulty", "max_difficulty"),
+        ):
+            minimum = cleaned_data.get(minimum_field)
+            maximum = cleaned_data.get(maximum_field)
+            if minimum is not None and maximum is not None and minimum > maximum:
+                self.add_error(maximum_field, "Must be greater than or equal to the minimum.")
+        return cleaned_data
 
     # These can be added later, right now we have no way of tracking them
     # favourited = forms.BooleanField(required=False)
     # completed = forms.BooleanField(required=False)
-

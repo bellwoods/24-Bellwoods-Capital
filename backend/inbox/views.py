@@ -1,8 +1,11 @@
+import logging
 """Routes for the Message API."""
 
 from django.contrib.auth import get_user_model
 from django.utils import timezone
 from django.shortcuts import get_object_or_404
+from django.db.models import Count, F, IntegerField, OuterRef, Q, Subquery, Value
+from django.db.models.functions import Coalesce
 
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
@@ -10,9 +13,14 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework import status
 from notifications.expo import send_push_message
 
-from journeys.models import Quest, SubmittedQuest, AIGeneratedUserQuest
+from journeys.models import Quest, SubmittedQuest, AIGeneratedUserQuest, Journey, SubmittedJourney
 
-from .serializers import ChatSerializer, MessageSerializer, ChatAccessHistorySerializer
+from .serializers import (
+    ChatSerializer,
+    MessageSerializer,
+    ChatAccessHistorySerializer,
+    MessageIntervalQuerySerializer,
+)
 from .models import Chat, Message, ChatAccessHistory
 
 # Utility to centralize admin permission checks for chat updates
@@ -53,9 +61,11 @@ def leave_chat(request, chat_id):
     chat.members.remove(user)
     chat.admins.remove(user)
 
-    # Delete chat if there is only 1 member left
+    # Delete chat if there is only 1 member left. The deleted chat has no
+    # members to notify, so respond right away.
     if chat.members.all().count() < 2:
         chat.delete()
+        return Response(deleted)
 
     # Notify all members of the chat about the member leaving
     for member in chat.members.all().exclude(username=name):
@@ -234,8 +244,13 @@ def get_all_messages(request, chat_id):
         - A parameter <chat_id> that is the id of the chat from which we want
         to get the messages from
     """
+    chat = get_object_or_404(Chat, chat_id=chat_id)
+    if request.user not in chat.members.all():
+        return Response({"details": "You are not a member of this chat."},
+                        status=status.HTTP_403_FORBIDDEN)
+
     # From the Messages model, chose all messages that have the given Chat ID
-    chat_messages = Message.objects.filter(chat_id=chat_id)
+    chat_messages = Message.objects.filter(chat_id=chat)
 
     # Serialize all the given messages as needed
     response = {
@@ -294,19 +309,24 @@ def get_messages_by_time_interval(request):
         - A parameter <to> that is the latest timestamp from which to get the
         message
     """
-    cid = request.query_params.get("chat_id")
-    from_time = request.query_params.get("from")
-    to_time = request.query_params.get("to")
+    serializer = MessageIntervalQuerySerializer(data={
+        "chat_id": request.query_params.get("chat_id"),
+        "start": request.query_params.get("from"),
+        "end": request.query_params.get("to"),
+    })
+    serializer.is_valid(raise_exception=True)
+    query = serializer.validated_data
+    chat = get_object_or_404(Chat, chat_id=query["chat_id"])
+    if not chat.members.filter(pk=request.user.pk).exists():
+        return Response(
+            {"details": "You are not a member of this chat."},
+            status=status.HTTP_403_FORBIDDEN,
+        )
 
-    # From the Messages model, chose all messages that have the given Chat ID
-    # and whose timestamp is between the requested times
-    chat_messages = Message.objects.filter(chat_id=cid)
-
-    # From these messages, choose those whose creation timestamps are within
-    # the interval
-    within_interval = chat_messages.filter(
-        timestamp__lte=from_time,
-        timestamp__gte=to_time
+    within_interval = Message.objects.filter(
+        chat_id=query["chat_id"],
+        time_sent__gte=query["start"],
+        time_sent__lte=query["end"],
     )
 
     # Serialize all the given messages as needed
@@ -316,35 +336,16 @@ def get_messages_by_time_interval(request):
 
     # Wrap array into response and return it
     return Response(response)
-
-@api_view(['GET'])
-@permission_classes([IsAuthenticated])
-def get_most_recent_message_time(request, chat_id):
-    try:
-        messages = Message.objects.filter(chat_id=chat_id)
-        if messages.count() == 1:
-            latest_message_time = -1
-        else:
-            latest_message_time = messages.latest('time_sent')
-    except Message.DoesNotExist:
-        return Response({"details": "No messages found for this chat"},
-                       status=404)
-    if latest_message_time == -1:
-        iso_format_time = -1
-    else:
-        iso_format_time = latest_message_time.time_sent.isoformat()
-    return Response({
-        'chat_id': chat_id,
-        'latest_message_time': iso_format_time
-    })
   
 
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def get_chats(request):
     """Responds to the user with all the chats that they are a member of."""
-    # get chats from user using the related objects reference
-    all_chats = request.user.chat_set.all()
+    all_chats = request.user.chat_set.prefetch_related(
+        "members__usermeta__interests",
+        "admins",
+    )
 
     result = ChatSerializer(all_chats, many=True, context={"request": request})
     return Response(result.data)
@@ -369,39 +370,51 @@ def get_all_chat_last_access_times(request):
 def get_all_chat_metadata(request):
     """Gets the latest message time and unread message count for all of the user's chats.
     """
-    chats = request.user.chat_set.all()
     user = request.user
-    result = {}
+    last_access_time = Subquery(
+        ChatAccessHistory.objects.filter(
+            chat_id=OuterRef("chat_id"),
+            user=user,
+        ).order_by("pk").values("last_access_time")[:1]
+    )
+    unread_message_count = (
+        Message.objects.filter(chat_id=OuterRef("pk"))
+        .exclude(sender=user)
+        .annotate(last_access_time=last_access_time)
+        .filter(
+            Q(last_access_time__isnull=True)
+            | Q(time_sent__gt=F("last_access_time"))
+        )
+        .order_by()
+        .values("chat_id")
+        .annotate(count=Count("m_id"))
+        .values("count")[:1]
+    )
+    latest_message_time = Subquery(
+        Message.objects.filter(chat_id=OuterRef("pk"))
+        .order_by("-time_sent")
+        .values("time_sent")[:1]
+    )
+    chats = user.chat_set.annotate(
+        latest_message_time=latest_message_time,
+        num_unread_messages=Coalesce(
+            Subquery(unread_message_count, output_field=IntegerField()),
+            Value(0),
+            output_field=IntegerField(),
+        ),
+    )
 
-    for chat in chats:
-        chat_id = chat.chat_id
-        latest_message_time = -1
-        num_unread_messages = 0
-
-        # Get the latest message time
-        messages = Message.objects.filter(chat_id=chat_id)
-        if not messages.exists():
-            latest_message_time = -1
-        else:
-            latest_message = messages.latest('time_sent')
-            latest_message_time = latest_message.time_sent.isoformat()
-
-        # Get number of unread messages
-        chat_messages = messages.exclude(sender=user)
-        chat_access_history = ChatAccessHistory.objects.filter(chat_id=chat_id, user=user).first()
-        if chat_access_history is None:
-            num_unread_messages = chat_messages.count()
-        else:
-            num_unread_messages = chat_messages.filter(
-                time_sent__gt=chat_access_history.last_access_time
-            ).count()
-        
-        result[str(chat_id)] = {
-            "latest_message_time": latest_message_time,
-            "num_unread_messages": num_unread_messages
+    return Response({
+        str(chat.chat_id): {
+            "latest_message_time": (
+                chat.latest_message_time.isoformat()
+                if chat.latest_message_time is not None
+                else -1
+            ),
+            "num_unread_messages": chat.num_unread_messages,
         }
-
-    return Response(result)
+        for chat in chats
+    })
 
 
 @api_view(['POST'])
@@ -439,6 +452,8 @@ def send_message(request):
             - "regular" for regular messages
             - "system" for special messages in response to certain user actions (e.g. leaving a chatroom)
             - "share quest" for special messages sent when sharing quests with friends
+            - "share journey" and "share submitted journey" for sharing a built-in or user-made journey
+        - <journey_id: Optional[int]> The journey a "share journey" or "share submitted journey" message links to
 
     The user must be authorized to send this message. They must be a member of
     the chat where they are sending this message.
@@ -450,6 +465,7 @@ def send_message(request):
         message_content = request.data["content"]
         chat_id = request.data["chat_id"]
         quest_id = request.data.get("quest_id")
+        journey_id = request.data.get("journey_id")
 
         sender = request.user
         chat = Chat.objects.get(chat_id=chat_id)
@@ -474,8 +490,7 @@ def send_message(request):
 
         if not found_message_type:
             response = {
-                "error": f"Unexpected message type given: {message_type}. "
-                         f"Correct message types are: {[choice[1] for choice in Message.MessageType.choices]}"
+                "error": "This message couldn't be sent because its format isn't supported. Update Thrive and try again."
             }
 
             status = 400  # Bad request
@@ -492,13 +507,23 @@ def send_message(request):
                 ai_generated_user_quest = AIGeneratedUserQuest.objects.get(id=quest_id)
             else:
                 quest = Quest.objects.get(id=quest_id)
+
+        journey = None
+        submitted_journey = None
+        # Built-in and user-made journeys are separate tables whose IDs can overlap,
+        # so the message type says which one journey_id refers to
+        if message_type == "SHJ":
+            journey = Journey.objects.get(id=journey_id)
+        elif message_type == "SSJ":
+            submitted_journey = SubmittedJourney.objects.get(id=journey_id)
+
         if sender not in chat.members.all() and sender.username != "thriveapp":
             # User is not authorized to send a message to this chat
             response = {
-                "details": "Sender is not a member of this chat."
+                "details": "You can't send messages to this chat because you are not a member. Return to your chat list and choose another chat."
             }
 
-            status = 401
+            status = 403
         else:
             # Add new message record to the database
             Message.objects.create(
@@ -508,7 +533,9 @@ def send_message(request):
                 message_type=message_type,
                 quest=quest,
                 submitted_quest = submitted_quest,
-                ai_generated_user_quest=ai_generated_user_quest
+                ai_generated_user_quest=ai_generated_user_quest,
+                journey=journey,
+                submitted_journey=submitted_journey,
             )
 
             for user in chat.members.all().exclude(username=sender.username):
@@ -519,13 +546,11 @@ def send_message(request):
                                         + message_content)
 
     except Exception as exception:
+        logging.getLogger(__name__).exception("Message request failed")
         # Bad request received
         response = {
-            "details": "Could not send this message. Make sure you provide the"
-                        + " id of the chat you are messaging and the content"
-                        + " of the message. Also, make sure that you are a"
-                        + " member of this chat. ",
-            "error_message": f"{exception}"
+            "details": "We couldn't send this message. Reopen the chat, check that you are still a member, and try again.",
+            "error_message": "The message could not be sent. Reopen the chat and try again."
         }
         status = 400
 
@@ -569,11 +594,10 @@ def send_quest_message(request):
 
         if request.user not in chat.members.all() and request.user.username != "thriveapp":
             response = {
-                "details": "Message could not be sent as the user is not apart of this chat," +
-                            " and not a superuser"
+                "details": "You can't send messages to this chat because you are not a member. Return to your chat list and choose another chat."
             }
 
-            status = 401
+            status = 403
 
             return Response(response, status=status)
 
@@ -608,12 +632,11 @@ def send_quest_message(request):
                                         + message_template)
 
     except Exception as exception:
+        logging.getLogger(__name__).exception("Message request failed")
+        status = 400
         response = {
-            "details": "Could not send this message. Make sure you provide the"
-                        + " id of the chat you are messaging and the content"
-                        + " of the message. Also, make sure that you are a"
-                        + " member of this chat. ",
-            "error_message": f"{exception}"
+            "details": "We couldn't send this message. Reopen the chat, check that you are still a member, and try again.",
+            "error_message": "The message could not be sent. Reopen the chat and try again."
         }
 
     return Response(response, status=status)
@@ -654,11 +677,10 @@ def send_submitted_quest_message(request):
 
         if request.user not in chat.members.all() and request.user.username != "thriveapp":
             response = {
-                "details": "Message could not be sent as the user is not apart of this chat," +
-                            " and not a superuser"
+                "details": "You can't send messages to this chat because you are not a member. Return to your chat list and choose another chat."
             }
 
-            status = 401
+            status = 403
 
             return Response(response, status=status)
 
@@ -693,12 +715,11 @@ def send_submitted_quest_message(request):
                                         + message_template)
 
     except Exception as exception:
+        logging.getLogger(__name__).exception("Message request failed")
+        status = 400
         response = {
-            "details": "Could not send this message. Make sure you provide the"
-                        + " id of the chat you are messaging and the content"
-                        + " of the message. Also, make sure that you are a"
-                        + " member of this chat. ",
-            "error_message": f"{exception}"
+            "details": "We couldn't send this message. Reopen the chat, check that you are still a member, and try again.",
+            "error_message": "The message could not be sent. Reopen the chat and try again."
         }
 
     return Response(response, status=status)
@@ -734,11 +755,10 @@ def send_ai_generated_user_quest_message(request):
         # Case if the user is not a member of this chat and not a superuser
         if request.user not in chat.members.all() and request.user.username != "thriveapp":
             response = {
-                "details": "Message could not be sent as the user is not apart of this chat," +
-                            " and not a superuser"
+                "details": "You can't send messages to this chat because you are not a member. Return to your chat list and choose another chat."
             }
 
-            status = 401
+            status = 403
 
             return Response(response, status=status)
 
@@ -770,12 +790,11 @@ def send_ai_generated_user_quest_message(request):
                                         + message_template)
 
     except Exception as exception:
+        logging.getLogger(__name__).exception("Message request failed")
+        status = 400
         response = {
-            "details": "Could not send this message. Make sure you provide the"
-                        + " id of the chat you are messaging and the content"
-                        + " of the message. Also, make sure that you are a"
-                        + " member of this chat. ",
-            "error_message": f"{exception}"
+            "details": "We couldn't send this message. Reopen the chat, check that you are still a member, and try again.",
+            "error_message": "The message could not be sent. Reopen the chat and try again."
         }
 
     return Response(response, status=status)
@@ -812,9 +831,10 @@ def rename_chat(request):
                 
         return Response({"details": "Chat name updated successfully."}, status=200)
     except Exception as e:
+        logging.getLogger(__name__).exception("Chat update failed")
         response = {
-            "datails": "Could not rename this chat.",
-            "error_message": f"{e}"
+            "details": "We couldn't rename this chat. Check that you are still a chat admin and try again.",
+            "error_message": "Reopen the chat and try again. If the problem continues, try again later."
         }
         return Response(response, status=400)
 
@@ -851,9 +871,11 @@ def remove_chat_member(request):
         chat.members.remove(to_remove)
         chat.admins.remove(to_remove)
 
-        # Delete chat if there is only 1 member left
+        # Delete chat if there is only 1 member left. The deleted chat has no
+        # members to notify, so respond right away.
         if chat.members.all().count() < 2:
             chat.delete()
+            return Response({"details": "Member removed successfully."}, status=200)
 
         # Notify all members of the chat about the member removal
         for member in chat.members.all().exclude(username=name):
@@ -863,9 +885,10 @@ def remove_chat_member(request):
 
         return Response({"details": "Member removed successfully."}, status=200)
     except Exception as e:
+        logging.getLogger(__name__).exception("Chat update failed")
         response = {
-            "datails": "Could not remove this member.",
-            "error_message": f"{e}"
+            "details": "We couldn't remove this member. Check that you are still a chat admin and try again.",
+            "error_message": "Reopen the chat and try again. If the problem continues, try again later."
         }
         return Response(response, status=400)
 
@@ -978,7 +1001,7 @@ def get_chat_members(request, chat_id):
         user = request.user
 
         if user not in members and user.username != "thriveapp":
-            return Response({"details": "You are not a member of this chat."}, status=401)
+            return Response({"details": "You are not a member of this chat."}, status=403)
 
         member_details = [
             {

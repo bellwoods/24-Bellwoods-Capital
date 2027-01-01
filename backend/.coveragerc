@@ -1,0 +1,22 @@
+[run]
+source = .
+omit =
+    */migrations/*
+    */tests.py
+    */tests/*
+    */test_*.py
+    manage.py
+    HappinessAppApi/settings.py
+    HappinessAppApi/wsgi.py
+    HappinessAppApi/asgi.py
+    HappinessAppApi/test_runner.py
+    # Django 3.0 only imports apps.py when default_app_config points at it, and
+    # no app here does, so these files never run
+    */apps.py
+
+[report]
+# Minimum backend coverage. `coverage report` (and so CI) fails below it
+fail_under = 85
+show_missing = True
+skip_covered = True
+skip_empty = True

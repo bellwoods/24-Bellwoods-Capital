@@ -1,10 +1,10 @@
 from django.urls import path
-from rest_framework.authtoken.views import obtain_auth_token
 from django.contrib.auth import views as auth_views
 from .views import *
 
 urlpatterns = [
-    path('login/', obtain_auth_token, name="api-user-login"),
+    path('login/', login, name="api-user-login"),
+    path('logout/', logout, name="api-user-logout"),
     path('register/', register, name="api-user-register"),
     path('is_admin/', is_admin, name="api-user-is-admin"),
     path('is_valid_token/', is_valid_token, name="api-user-is-valid-token"),
@@ -63,8 +63,6 @@ urlpatterns = [
          name="api-get-active-journeys"),
     path('sample-non-buddy/', get_random_non_buddy, name='api-get-random-user'),
     path('set-expo-token/', set_expo_token, name='api-set-expo-token'),
-    path('set-user-interests/', set_user_interests,
-         name='api-set-user-interests'),
     path('get-user-interests/', get_user_interests,
          name='api-get-user-interests'),
     path('get-user-playlist/', playlist, name='api-get-user-playlist'),
@@ -90,8 +88,7 @@ urlpatterns = [
     path('get-users-with-search/', get_users_with_search,
          name='get-users-with-search'),
     path('set-phone-number/', set_phone_number, name='set-phone-number'),
-    path('get-user-with-phone-number/', get_user_with_phone_number,
-         name='get-user-with-phone-number'),
+    path('match-phone-numbers/', match_phone_numbers, name='match-phone-numbers'),
     path('get-name-with-username/', get_name_with_username,
          name='get-name-with-username'),
     path('set-username/', set_username, name='set-username'),

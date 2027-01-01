@@ -19,10 +19,15 @@ from . import views
 from django.conf.urls.static import static 
 from django.conf import settings
 from django.contrib.staticfiles.urls import staticfiles_urlpatterns
+from drf_spectacular.views import SpectacularAPIView, SpectacularRedocView, SpectacularSwaggerView
 
 urlpatterns = [
     path('', views.home),
     path('admin/', admin.site.urls),
+    # API docs: the OpenAPI schema, and Swagger UI / ReDoc pages that render it
+    path('api/schema/', SpectacularAPIView.as_view(), name='api-schema'),
+    path('api/docs/', SpectacularSwaggerView.as_view(url_name='api-schema'), name='api-docs'),
+    path('api/redoc/', SpectacularRedocView.as_view(url_name='api-schema'), name='api-redoc'),
     path('api/journeys/', include('journeys.urls')),
     path('api/auth/', include('users.urls')),
     path('api/progress/', include('progress.urls')),
